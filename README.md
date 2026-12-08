@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Mac/Resources/MailGeek.png" alt="Icona MailGeek con geco verde" width="160" height="160">
+</p>
+
 # MailGeek per macOS
 
 Un client email nativo per leggere, cercare e organizzare la posta sul Mac. Interfaccia in italiano, ricezione IMAP e POP3, invio SMTP e archivio locale.
