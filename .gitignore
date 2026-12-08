@@ -1,0 +1,28 @@
+# Dati personali e configurazioni locali
+/Save/
+*.[iI][nN][iI]
+.env
+.env.*
+*.eml
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Pacchetti e prodotti di compilazione
+*.app/
+*.zip
+*.dmg
+*.o
+*.swiftmodule
+*.swiftdoc
+.build/
+.swiftpm/
+build/
+dist/
+
+# File locali e metadati macOS
+.DS_Store
+._*
+.local/
+*.log

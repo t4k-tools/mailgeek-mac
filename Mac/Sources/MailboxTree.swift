@@ -1,0 +1,101 @@
+import Foundation
+
+enum MailboxKind: String, CaseIterable {
+    case inbox = "Posta in arrivo", important = "Importanti", sent = "Inviati", drafts = "Bozze"
+    case starred = "Speciali", all = "Tutti i messaggi", archive = "Archivio", junk = "Spam", trash = "Cestino"
+
+    static let primaryIMAP: [Self] = [.inbox, .starred, .sent, .drafts, .archive, .junk, .trash]
+    var imapTitle: String {
+        switch self {
+        case .sent: return "Posta inviata"
+        case .junk: return "Posta indesiderata"
+        default: return rawValue
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .inbox: return "tray"
+        case .important: return "chevron.right.2"
+        case .sent: return "paperplane"
+        case .drafts: return "doc"
+        case .starred: return "star"
+        case .all: return "tray.2"
+        case .archive: return "archivebox"
+        case .junk: return "exclamationmark.octagon"
+        case .trash: return "trash"
+        }
+    }
+    static let local: [Self] = [.inbox,.sent,.drafts,.all,.junk,.trash]
+    static func named(_ name: String) -> Self? {
+        switch name.lowercased() {
+        case "inbox","posta in arrivo": return .inbox
+        case "important","importanti": return .important
+        case "sent","sent items","sent mail","posta inviata","inviati": return .sent
+        case "drafts","bozze": return .drafts
+        case "starred","speciali": return .starred
+        case "all mail","tutti i messaggi": return .all
+        case "archive","archivio": return .archive
+        case "spam","junk","posta indesiderata": return .junk
+        case "trash","deleted items","cestino": return .trash
+        default: return nil
+        }
+    }
+}
+
+struct MailboxNode: Identifiable {
+    let id: String
+    let title: String
+    let kind: MailboxKind?
+    let selectable: Bool
+    var children: [Self]
+
+    static func primaryFolders(_ folders: [IMAPFolder]) -> [Self] {
+        func priority(_ box: IMAPFolder) -> (Int, Int, String) {
+            let rank = box.name.uppercased() == "INBOX" ? 0 : (box.specialUse == nil ? 2 : 1)
+            let depth = box.delimiter.map { box.name.components(separatedBy: $0).count } ?? 1
+            return (rank, depth, box.name)
+        }
+        let byRole = Dictionary(grouping: folders, by: \.kind)
+        return MailboxKind.primaryIMAP.compactMap { kind in
+            guard let box = byRole[kind]?.min(by: { priority($0) < priority($1) }) else { return nil }
+            return Self(id: box.name, title: kind.imapTitle, kind: kind, selectable: true, children: [])
+        }
+    }
+
+    static func sections(_ folders: [IMAPFolder]) -> (primary: [Self], personal: [Self]) {
+        let primary = primaryFolders(folders)
+        let primaryIDs = Set(primary.map(\.id))
+        return (primary, personalTree(folders.filter { !primaryIDs.contains($0.name) }))
+    }
+
+    private static func personalTree(_ folders: [IMAPFolder]) -> [Self] {
+        var listed = [String:IMAPFolder](), parts = [String:String](), children = [String:Set<String>]()
+        for box in folders {
+            listed[box.name] = box
+            let components = box.delimiter.map { box.name.components(separatedBy: $0) } ?? [box.name]
+            var parent = ""
+            for (i, label) in components.enumerated() {
+                let key = components.prefix(i+1).joined(separator: box.delimiter ?? "")
+                guard !key.isEmpty else { continue }
+                parts[key] = label
+                children[parent, default: []].insert(key)
+                parent = key
+            }
+        }
+        func nodes(_ parent: String) -> [Self] {
+            (children[parent] ?? []).flatMap { key -> [Self] in
+                let box = listed[key], leaf = IMAPFolder(name: parts[key] ?? key).title
+                let nested = nodes(key)
+                if parent.isEmpty, box == nil, ["[gmail]","[google mail]"].contains(key.lowercased()) { return nested }
+                let kind = box?.kind.flatMap { MailboxKind.primaryIMAP.contains($0) ? nil : $0 }
+                return [Self(id:key,title:kind?.rawValue ?? leaf,kind:kind,selectable:box != nil,children:nested)]
+            }.sorted {
+                let l = $0.kind.flatMap { MailboxKind.allCases.firstIndex(of:$0) } ?? Int.max
+                let r = $1.kind.flatMap { MailboxKind.allCases.firstIndex(of:$0) } ?? Int.max
+                return l == r ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : l < r
+            }
+        }
+        return nodes("")
+    }
+}
