@@ -35,6 +35,7 @@ int deliver_mail(const char *url, const char *user, const char *password,
     char *list = strdup(recipients), *state = NULL;
     CURLcode code = CURLE_OUT_OF_MEMORY;
     int uncertain = 0;
+    if (capacity > 0) error[0] = 0;
     if (!session || !list) goto done;
     for (char *p = strtok_r(list, "\n", &state); p; p = strtok_r(NULL, "\n", &state)) {
         struct curl_slist *added = curl_slist_append(addresses, p);
@@ -50,6 +51,7 @@ int deliver_mail(const char *url, const char *user, const char *password,
     SET(CURLOPT_CONNECTTIMEOUT, 20L);
     SET(CURLOPT_TIMEOUT, 120L);
     SET(CURLOPT_NOSIGNAL, 1L);
+    if (capacity >= CURL_ERROR_SIZE) { SET(CURLOPT_ERRORBUFFER, error); }
     if (*user) {
         SET(CURLOPT_USERNAME, user);
         SET(CURLOPT_PASSWORD, password);
@@ -75,7 +77,7 @@ int deliver_mail(const char *url, const char *user, const char *password,
         uncertain = reply < 400 || reply >= 600;
     }
 done:
-    if (code != CURLE_OK) snprintf(error, capacity, "%s", curl_easy_strerror(code));
+    if (code != CURLE_OK && capacity > 0 && !error[0]) snprintf(error, capacity, "%s", curl_easy_strerror(code));
     if (session) curl_easy_cleanup(session);
     curl_slist_free_all(addresses);
     free(list);

@@ -8,8 +8,6 @@ struct MailSidebar: View {
     let manage: () -> Void
     @ViewState private var expandedBranches = Set<Folder>()
 
-    @ViewState private var expandedFolderLists = Set<UUID>()
-
     private var sky: Color { Color(red:0.83,green:0.89,blue:0.99) }
     private func row(_ title: String, icon: String, level: Int = 0, selected: Bool = false,
                      expanded: Bool? = nil, count: Int? = nil, server: Bool = false) -> some View {
@@ -76,21 +74,29 @@ struct MailSidebar: View {
             serverRow(node, profile:profile, level:1)
         }
         if !sections.personal.isEmpty {
-            let open = expandedFolderLists.contains(profile.id)
-            VStack(spacing:4) {
-                Divider()
-                Button {
-                    if open { expandedFolderLists.remove(profile.id) }
-                    else { expandedFolderLists.insert(profile.id) }
-                } label: {
-                    row("Cartelle", icon:"folder", level:1, expanded:open, server:true)
-                }.buttonStyle(.plain)
+            Divider()
+            ForEach(visibleNodes(sections.personal,account:profile.id),id:\.node.id) { item in
+                serverRow(item.node, profile:profile, level:item.level)
             }
-            if open {
-                ForEach(visibleNodes(sections.personal,account:profile.id,level:2),id:\.node.id) { item in
-                    serverRow(item.node, profile:profile, level:item.level)
-                }
+        }
+        if store.loadingMailboxes.contains(profile.id) {
+            HStack(spacing:6) {
+                ProgressView().controlSize(.small)
+                Text("Caricamento cartelle…").font(.caption)
+            }.padding(.leading,16)
+        } else {
+            if let issue = store.mailboxIssues[profile.id] {
+                Label(issue,systemImage:"exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    .help(issue).padding(.leading,16)
             }
+            Button {
+                Task { await store.loadMailboxes(profile,force:true) }
+            } label: {
+                Label(store.mailboxIssues[profile.id] != nil ? "Riprova cartelle" :
+                      store.mailboxes[profile.id] == nil ? "Carica cartelle" : "Aggiorna cartelle",
+                      systemImage:"arrow.clockwise").font(.caption)
+            }.buttonStyle(.borderless).padding(.leading,16)
         }
     }
 
@@ -146,9 +152,14 @@ struct MailSidebar: View {
                     Button(action:manage) { Label("Gestisci account…",systemImage:"person.crop.circle") }.buttonStyle(.plain)
                     ForEach(store.profiles) { p in
                         HStack(spacing:2) {
-                            Button { if p.isDraft { edit(p) } else { store.toggleAccount(p) } } label: {
-                                row(p.displayName,icon:p.isDraft ? "doc" : "envelope",
-                                    expanded:p.isDraft ? nil : store.expandedAccounts.contains(p.id))
+                            if !p.isDraft {
+                                Button { store.toggleAccount(p) } label: {
+                                    Image(systemName:store.expandedAccounts.contains(p.id) ? "chevron.down" : "chevron.right")
+                                        .font(.system(size:9,weight:.semibold)).frame(width:12,height:24)
+                                }.buttonStyle(.borderless).help("Apri o chiudi le cartelle")
+                            }
+                            Button { if p.isDraft { edit(p) } else { store.openAccount(p) } } label: {
+                                row(p.displayName,icon:p.isDraft ? "doc" : "envelope")
                             }.buttonStyle(.plain)
                             pencil(p)
                         }.contextMenu { Button("Modifica profilo…") { edit(p) } }
@@ -161,6 +172,7 @@ struct MailSidebar: View {
                 }
             }.listStyle(.sidebar).scrollContentBackground(geek ? .hidden : .automatic)
         }.background(geek ? Color(red:0.97,green:0.98,blue:1) : .clear)
+         .task { await store.loadSidebarMailboxes() }
     }
 }
 

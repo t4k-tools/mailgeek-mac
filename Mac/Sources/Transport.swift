@@ -14,9 +14,9 @@ struct Secrets: Codable {
         if profile.sessionPasswordsOnly == true { return session ?? Secrets() }
         return try read(profile.id)
     }
-    // Keep the existing service identifier so saved passwords remain accessible.
+    // Il trasferimento dei dati delle versioni precedenti avviene nello strumento esterno.
     static func query(_ id: UUID) -> [String:Any] {
-        [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:"local.gm.PopcornMac", kSecAttrAccount as String:id.uuidString]
+        [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:"local.gm.MailGeek", kSecAttrAccount as String:id.uuidString]
     }
     static func read(_ id: UUID) throws -> Secrets {
         var q = query(id), result: CFTypeRef?
@@ -34,7 +34,7 @@ struct Secrets: Codable {
     }
     func save(_ id: UUID) throws {
         let q = Self.query(id)
-        let values = [kSecValueData as String:try JSONEncoder().encode(self)]
+        let values: [String:Any] = [kSecValueData as String:try JSONEncoder().encode(self), kSecAttrLabel as String:"MailGeek"]
         var code = SecItemUpdate(q as CFDictionary, values as CFDictionary)
         if code == errSecItemNotFound { code = SecItemAdd(q.merging(values) { $1 } as CFDictionary, nil) }
         guard code == errSecSuccess else {
@@ -48,15 +48,46 @@ protocol Wire {
     func write(_ command: String) throws
 }
 
-protocol LiteralWire: Wire { func bytes(_ count: Int) throws -> Data }
+protocol LiteralWire: Wire {
+    func bytes(_ count: Int) throws -> Data
+    func bind(_ operation: MailOperation?)
+    func close()
+}
+extension LiteralWire {
+    func bind(_ operation: MailOperation?) {}
+    func close() {}
+}
+
+private final class TLSCancellationBinding {
+    let socket: NWConnection
+    private let lock = NSLock()
+    private var generation = UUID()
+    init(_ socket: NWConnection) { self.socket = socket }
+    func advance() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        generation = UUID(); return generation
+    }
+    func cancel(_ token: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if token == generation { socket.cancel() }
+    }
+}
 
 final class TLSWire: LiteralWire {
     let connection: NWConnection
+    private let binding: TLSCancellationBinding
+    private var operation: MailOperation
+    private var cancellation: UUID?
     private var buffer = Data()
     private var eof = false
     init(host: String, port: Int) throws {
         guard validHost(host), let number = UInt16(exactly: port), let endpoint = NWEndpoint.Port(rawValue: number), number > 0 else { throw MailError("Server o porta di ricezione non validi.") }
         connection = NWConnection(host: NWEndpoint.Host(host), port: endpoint, using: .tls)
+        binding = TLSCancellationBinding(connection)
+        operation = MailOperation.current ?? MailOperation()
+        let binding = self.binding, token = binding.advance()
+        cancellation = operation.onCancel { binding.cancel(token) }
+        try operation.check()
         let ready = DispatchSemaphore(value: 0)
         var failure: Error?
         connection.stateUpdateHandler = { state in
@@ -71,11 +102,23 @@ final class TLSWire: LiteralWire {
         connection.stateUpdateHandler = nil
         if let failure { connection.cancel(); throw failure }
     }
-    deinit { connection.cancel() }
+    deinit {
+        if let cancellation { operation.removeHandler(cancellation) }
+        connection.cancel()
+    }
+    func close() { connection.cancel() }
+    func bind(_ next: MailOperation?) {
+        let token = binding.advance(), binding = self.binding
+        if let cancellation { operation.removeHandler(cancellation) }
+        operation = next ?? MailOperation()
+        cancellation = next?.onCancel { binding.cancel(token) }
+    }
     private func wait(_ sem: DispatchSemaphore) throws {
-        if sem.wait(timeout: .now()+25) == .timedOut { connection.cancel(); throw MailError("Il server non ha risposto entro 25 secondi.") }
+        do { try operation.wait(sem) }
+        catch { connection.cancel(); throw error }
     }
     func write(_ command: String) throws {
+        try operation.check()
         let sem = DispatchSemaphore(value: 0)
         var failure: Error?
         connection.send(content: Data((command + "\r\n").utf8), completion: .contentProcessed { error in failure = error; sem.signal() })
@@ -84,6 +127,7 @@ final class TLSWire: LiteralWire {
     }
     func line() throws -> Data {
         while true {
+            try operation.check()
             if let end = buffer.firstIndex(of: 10) {
                 var line = Data(buffer[..<end]); buffer.removeSubrange(...end)
                 if line.last == 13 { line.removeLast() }
@@ -94,6 +138,7 @@ final class TLSWire: LiteralWire {
         }
     }
     func bytes(_ count: Int) throws -> Data {
+        try operation.check()
         guard (0...32*1024*1024).contains(count) else { throw MailError("Il messaggio supera 32 MB.") }
         while buffer.count < count { try receive() }
         let result = Data(buffer.prefix(count))
@@ -101,6 +146,7 @@ final class TLSWire: LiteralWire {
         return result
     }
     private func receive() throws {
+        try operation.check()
         guard !eof else { throw MailError("Connessione interrotta.") }
         let sem = DispatchSemaphore(value: 0)
         var part: Data?, failure: Error?, finished = false
@@ -116,21 +162,36 @@ final class TLSWire: LiteralWire {
 
 struct POP {
     let wire: Wire
+    private let password: String
     init(_ wire: Wire, user: String, password: String) throws {
         self.wire = wire
+        self.password = password
         guard !user.isEmpty, !password.isEmpty, [user,password].allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { throw MailError("Controlla nome utente e password POP3 nel profilo.") }
         try expectOK()
         try command("USER " + user)
         try command("PASS " + password)
     }
     private func expectOK() throws {
-        guard String(decoding: try wire.line(), as: UTF8.self).components(separatedBy: " ").first == "+OK" else { throw MailError("Il server POP3 ha rifiutato la richiesta. Controlla le credenziali e il supporto ai comandi POP3.") }
+        try Task.checkCancellation()
+        try MailOperation.current?.check()
+        let reply = String(decoding:try wire.line(),as:UTF8.self)
+        guard reply.components(separatedBy:" ").first == "+OK" else {
+            let reason = String(reply.components(separatedBy:.controlCharacters).joined().prefix(400))
+                .replacingOccurrences(of:password,with:"[omesso]")
+            throw MailError("POP3 · " + reason + ". Controlla le credenziali e il supporto ai comandi POP3.")
+        }
     }
-    func command(_ text: String) throws { try wire.write(text); try expectOK() }
+    func command(_ text: String) throws {
+        try Task.checkCancellation()
+        try MailOperation.current?.check()
+        try wire.write(text); try expectOK()
+    }
     private func multiline(_ command: String) throws -> Data {
         try self.command(command)
         var data = Data()
         while true {
+            try Task.checkCancellation()
+            try MailOperation.current?.check()
             var line = try wire.line()
             if line == Data([46]) { return data }
             if line.starts(with: [46,46]) { line.removeFirst() }
@@ -147,10 +208,10 @@ struct POP {
             return (n,String(pair[1]))
         }
     }
-    func list(limit: Int) throws -> (rows: [Row], total: Int) {
+    func list(limit: Int, excluding: Set<String> = []) throws -> (rows: [Row], total: Int) {
         let ids = try identifiers().sorted { $0.0 > $1.0 }
         var rows = [Row]()
-        for (number, uid) in ids.prefix(limit) {
+        for (number, uid) in ids.filter({ !excluding.contains($0.1) }).prefix(limit) {
             try Task.checkCancellation()
             try wire.write("TOP \(number) 0")
             let reply = String(decoding: try wire.line(), as: UTF8.self)
@@ -160,6 +221,8 @@ struct POP {
                 guard reply.hasPrefix("+OK") else { throw MailError("Risposta POP3 non valida.") }
                 var header = Data()
                 while true {
+                    try Task.checkCancellation()
+                    try MailOperation.current?.check()
                     var line = try wire.line()
                     if line == Data([46]) { break }
                     if line.starts(with:[46,46]) { line.removeFirst() }
@@ -168,23 +231,55 @@ struct POP {
                 }
                 header.append(contentsOf: [13,10])
                 let mail = Letter(header)
-                // TOP non contiene la struttura delle parti: serve RETR per distinguere file e immagini inline.
-                rows.append(Row(uid,mail.mediaType.hasPrefix("multipart/") ? Letter(try multiline("RETR \(number)")) : mail))
+                var row = Row(uid,mail)
+                row.attachmentStatusKnown = !mail.mediaType.hasPrefix("multipart/")
+                rows.append(row)
             }
         }
         try command("QUIT")
         return (rows,ids.count)
     }
-    func search(_ query: MailSearch) throws -> [Row] {
-        var rows = [Row]()
-        for (number, uid) in try identifiers() {
+    func search(_ query: MailSearch) throws -> [Row] { try searchPage(query).rows }
+    func searchPage(_ query: MailSearch, limit: Int? = nil, after: String? = nil, newestFirst: Bool = false) throws -> LocalSearchPage {
+        var result = LocalSearchPage()
+        let all = try identifiers(), ids = newestFirst ? all.sorted { $0.0 > $1.0 } : all
+        var started = after == nil
+        var metadata = query; metadata.text = ""; metadata.attachmentsOnly = false
+        for (number, uid) in ids {
             try Task.checkCancellation()
-            let mail = Letter(try multiline("RETR " + String(number)))
+            if !started { if uid == after { started = true }; continue }
+            if let limit, result.rows.count >= limit { result.more = true; break }
+            result.cursor = uid
+            let mail: Letter
+            if !query.sender.isEmpty || query.since != nil || query.through != nil {
+                try wire.write("TOP \(number) 0")
+                let response = String(decoding:try wire.line(),as:UTF8.self)
+                if response.hasPrefix("+OK") {
+                    var data = Data()
+                    while true {
+                        try Task.checkCancellation()
+                        var line = try wire.line()
+                        if line == Data([46]) { break }
+                        if line.starts(with:[46,46]) { line.removeFirst() }
+                        guard data.count < 1024 * 1024 else { throw MailError("Intestazione troppo lunga.") }
+                        data.append(line); data.append(contentsOf:[13,10])
+                    }
+                    data.append(contentsOf:[13,10])
+                    let header = Letter(data), row = Row(uid,header)
+                    guard metadata.matches(date:row.sentAt,sender:header["from"],hasAttachments:false,content:{ "" }) else { continue }
+                    if query.text.isEmpty && !query.attachmentsOnly {
+                        var row = row; row.attachmentStatusKnown = !header.mediaType.hasPrefix("multipart/")
+                        result.rows.append(row); continue
+                    }
+                } else if !response.hasPrefix("-ERR") { throw MailError("Risposta POP3 non valida.") }
+                mail = Letter(try multiline("RETR " + String(number)))
+            } else { mail = Letter(try multiline("RETR " + String(number))) }
             var row = Row(uid,mail)
-            if query.localMatch(mail,row:&row) { rows.append(row) }
+            if query.localMatch(mail,row:&row) { result.rows.append(row) }
         }
+        guard started else { throw MailError("La casella POP3 è cambiata. Ripeti la ricerca.") }
         try command("QUIT")
-        return rows
+        return result
     }
     func act(uid: String, delete: Bool) throws -> Data {
         guard let (number,_) = try identifiers().first(where: { $0.1 == uid }) else { throw MailError("Il messaggio non è più presente sul server. Aggiorna l’elenco.") }

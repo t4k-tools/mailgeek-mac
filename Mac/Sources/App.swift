@@ -4,10 +4,25 @@ import AppKit
 // Use the property wrapper available in standalone Command Line Tools.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
+@MainActor final class MailAppDelegate: NSObject, NSApplicationDelegate {
+    var flush: () -> Bool = { true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        flush() ? .terminateNow : .terminateCancel
+    }
+}
+
 @main struct MailGeekApp: App {
+    @NSApplicationDelegateAdaptor(MailAppDelegate.self) private var delegate
     @StateObject private var store = Store()
     var body: some Scene {
-        Window("MailGeek", id: "posta") { Reader(store: store) }
+        Window("MailGeek", id: "posta") {
+            Reader(store:store).onAppear {
+                delegate.flush = {
+                    do { try store.flushScheduledDrafts(); return true }
+                    catch { store.error = "Salvataggio delle bozze prima dell’uscita: " + error.localizedDescription; return false }
+                }
+            }
+        }
             .defaultSize(width: 1120, height: 690)
             .commands {
                 CommandGroup(replacing: .newItem) {
@@ -19,9 +34,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 }
 
 enum Editor: Identifiable {
-    case profile(Profile), draft(Draft), profiles, contacts, signatures
+    case profile(Profile), draft(Draft), profiles, contacts, signatures, spamRules
     var id: String {
-        switch self { case .profile(let p): return p.id.uuidString; case .draft(let d): return d.id.uuidString; case .profiles: return "profiles"; case .contacts: return "contacts"; case .signatures: return "signatures" }
+        switch self { case .profile(let p): return p.id.uuidString; case .draft(let d): return d.id.uuidString; case .profiles: return "profiles"; case .contacts: return "contacts"; case .signatures: return "signatures"; case .spamRules: return "spamRules" }
     }
 }
 
@@ -37,6 +52,9 @@ struct Reader: View {
     @ViewState private var forwarding = false
     @AppStorage("reader.sidebarWidth") private var sidebarWidth = 238.0
     @AppStorage("reader.listWidth") private var listWidth = ReaderLayout.listRange.lowerBound
+    private var isLocalArchive: Bool {
+        store.folder.isLocalArchive
+    }
     private var title: String {
         switch store.folder {
         case .unified: return "Arrivo unificato"
@@ -54,7 +72,9 @@ struct Reader: View {
     }
     private var emptyListText: String {
         if store.collecting || store.busy { return "Caricamento…" }
+        if isLocalArchive && store.archiveProblem != nil { return "Archivio locale non disponibile" }
         if store.folder == .globalSearch && store.appliedQuery == nil { return "Inserisci un testo o scegli un filtro." }
+        if store.folder == .globalSearch && store.hasMoreMessages { return "Nessun risultato in questa pagina. Carica altri risultati per continuare." }
         if store.folder == .globalSearch || !store.search.isEmpty { return "Nessun risultato" }
         return "Nessun messaggio in questa cartella"
     }
@@ -74,7 +94,7 @@ struct Reader: View {
     }
     private func compose(_ mode: String = "", message: Letter? = nil) {
         var d = Draft()
-        if !mode.isEmpty, let m = message ?? store.raw.map(Letter.init) {
+        if !mode.isEmpty, let m = message ?? store.displayedMail ?? store.raw.map(Letter.init) {
             store.prepareReplySender(&d)
             let reply = mode == "Re"
             if reply {
@@ -82,7 +102,8 @@ struct Reader: View {
                 do { d.to = try replyRecipients(to:m,ownAddress:store.profile?.address).joined(separator:", ") }
                 catch { store.error = error.localizedDescription; return }
             }
-            d.subject = m["subject"].lowercased().hasPrefix(mode.lowercased()+":") ? m["subject"] : mode + ": " + m["subject"]
+            let subject = store.subject(m["subject"],from:m["from"],profile:store.profile)
+            d.subject = subject.lowercased().hasPrefix(mode.lowercased()+":") ? subject : mode + ": " + subject
             d.quote = (reply ? m.body.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") : "----- Messaggio originale -----\nDa: " + m["from"] + "\nData: " + m["date"] + "\n\n" + m.body)
             if !reply {
                 let files = m.attachments()
@@ -112,6 +133,16 @@ struct Reader: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(title).font(.title2.bold()).lineLimit(1)
+                if isLocalArchive, let issue = store.archiveProblem {
+                    Text(issue).font(.caption).foregroundStyle(.secondary)
+                    if let root = store.root {
+                        Text(root.path).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(root.path).textSelection(.enabled)
+                    }
+                    HStack {
+                        Button("Apri archivio…") { store.openArchive() }
+                        Button("Riprova") { store.refresh() }.disabled(store.scanning)
+                    }
+                }
                 if store.folder == .drafts && store.unreadableDraftCount > 0 {
                     let count = store.unreadableDraftCount
                     Label(count == 1 ? "1 bozza illeggibile" : "\(count) bozze illeggibili", systemImage: "exclamationmark.triangle")
@@ -144,7 +175,8 @@ struct Reader: View {
                         HStack(spacing: 5) {
                             if row.unread == true { Circle().fill(Color.accentColor).frame(width: 7,height: 7).accessibilityLabel("Non letto") }
                             if row.hasAttachments { Image(systemName:"paperclip").accessibilityLabel("Allegati") }
-                            Text(row.subject).fontWeight(row.unread == false ? .regular : .semibold).lineLimit(2)
+                            else if !row.attachmentStatusKnown { Image(systemName:"ellipsis.circle").foregroundStyle(.secondary).help("Gli allegati saranno verificati all’apertura") }
+                            Text(store.subject(for:row)).fontWeight(row.unread == false ? .regular : .semibold).lineLimit(2)
                         }
                         if store.folder.combinesMail {
                             Text(originLabel(row)).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(2)
@@ -154,8 +186,8 @@ struct Reader: View {
                     }.padding(.vertical,4).tag(row.id)
                 }.listStyle(.inset)
             }
-            if (store.folder == .unified || store.profile != nil) && store.total > store.inbox.count {
-                Button(store.folder == .unified ? "Carica altri 50 per account" : "Carica altri 50") { store.refresh(more: true) }.padding(8).disabled(store.busy || store.collecting)
+            if (store.folder.combinesMail || store.profile != nil) && store.hasMoreMessages {
+                Button(store.folder == .globalSearch ? "Carica altri risultati" : store.folder == .unified ? "Carica altri 50 per account" : "Carica altri 50") { store.refresh(more: true) }.padding(8).disabled(store.busy || store.collecting)
             }
         }
     }
@@ -168,11 +200,11 @@ struct Reader: View {
                 ScrollView { Text(draft.outgoingBody).frame(maxWidth:.infinity,alignment:.leading) }
             }.padding()
         } else if let data = store.raw {
-            let mail = Letter(data)
+            let mail = store.displayedMail ?? Letter(data)
             let files = store.receivedFiles
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(mail["subject"].isEmpty ? "(Senza oggetto)" : mail["subject"]).font(.title2.bold()).textSelection(.enabled)
+                    Text(mail["subject"].isEmpty ? "(Senza oggetto)" : store.subject(mail["subject"],from:mail["from"],profile:store.profile)).font(.title2.bold()).textSelection(.enabled)
                     ForEach([("from","Da"),("to","A"),("cc","Cc"),("date","Data")], id: \.0) { field in
                         if !mail[field.0].isEmpty {
                             HStack(alignment: .top) { Text(field.1).foregroundStyle(.secondary).frame(width: 38, alignment: .leading); Text(mail[field.0]).textSelection(.enabled) }
@@ -185,7 +217,7 @@ struct Reader: View {
                         if !source, let formatted = store.formattedBody {
                             HTMLMailView(content:formatted).id(store.selected).padding(18)
                         } else {
-                            Text(verbatim: source ? legacyText(data) : mail.body)
+                            Text(verbatim: source ? legacyText(data) : store.displayedText)
                             .font(source ? .system(.body, design: .monospaced) : .body).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(18)
                         }
@@ -221,7 +253,7 @@ struct Reader: View {
                                     Button(box.title) { store.move(to: box.name) }
                                 }
                             }
-                        }.fixedSize().disabled(store.busy || store.moving || store.collecting)
+                        }.fixedSize().disabled(store.busy || store.moving)
                     }
                     Button("Salva .eml…") { store.export() }
                 }.padding(10)
@@ -282,6 +314,17 @@ struct Reader: View {
                     else { Button("Risultati parziali · Dettagli") { store.error = store.collectionNote } }
                 }
                 Text(store.status.isEmpty ? (store.scanning ? "Apertura archivio…" : "\(store.visible.count) messaggi") : store.status).lineLimit(2)
+                if !store.filteringSpam.isEmpty { Text("Filtro antispam…") }
+                if !store.spamIssues.isEmpty {
+                    Menu("Antispam: attenzione") {
+                        Button("Dettagli…") {
+                            store.error = store.spamIssues.map { id,issue in
+                                (store.profiles.first(where:{ $0.id == id })?.displayName ?? "Account") + " · " + issue
+                            }.sorted().joined(separator:"\n")
+                        }
+                        Button("Riprova filtro") { store.retrySpamFilters() }
+                    }.fixedSize()
+                }
                 Spacer()
                 if store.lastMove != nil {
                     Button("Annulla spostamento") { store.undoMove() }.disabled(store.moving)
@@ -301,9 +344,13 @@ struct Reader: View {
                 .help("Cerca in tutta la posta").keyboardShortcut("f",modifiers:[.command,.shift])
             Button { compose("Re") } label: { Label("Rispondi",systemImage:"arrowshape.turn.up.left") }.disabled(store.raw == nil)
             Button { compose("Fwd") } label: { Label("Inoltra",systemImage:"arrowshape.turn.up.right") }.disabled(store.raw == nil || forwarding)
+            Button { store.confirmSpam = true } label: { Label("Spam",systemImage:"exclamationmark.octagon") }
+                .help("Sposta in Spam e blocca il mittente o il dominio").disabled(!store.canClassifySpam || store.spamSender == nil)
+            Button { store.classifySpam(false) } label: { Label("Non è spam",systemImage:"checkmark.shield") }
+                .help("Consenti il mittente e recupera il messaggio dalla cartella Spam").disabled(!store.canClassifySpam || store.spamSender == nil)
             if let archive = store.primaryMailbox(.archive), archive != store.mailboxName {
                 Button { store.move(to: archive) } label: { Label("Archivia", systemImage: "archivebox") }
-                    .help("Sposta in Archivio").disabled(store.selected == nil || store.busy || store.moving || store.collecting)
+                    .help("Sposta in Archivio").disabled(store.selected == nil || store.busy || store.moving)
             }
             Button {
                 if store.profile?.usesIMAP == true && !store.inTrash {
@@ -312,7 +359,7 @@ struct Reader: View {
                 } else { confirmDelete = true }
             } label: {
                 Label(trashTitle, systemImage:"trash")
-            }.help(trashTitle).disabled(store.selected == nil || store.busy || store.moving || store.collecting || store.folder == .drafts || store.selectedDraft != nil || (store.profile == nil && store.scanning))
+            }.help(trashTitle).disabled(store.selected == nil || store.busy || store.moving || store.folder == .drafts || store.selectedDraft != nil || (store.profile == nil && store.scanning))
             Menu {
                 Button("Apri archivio…") { store.openArchive() }
                 Button("Importa profili da INI…") { store.importINI() }
@@ -321,6 +368,7 @@ struct Reader: View {
                 if let p = store.profile { Button("Modifica profilo…") { editProfile(p) } }
                 Button("Gestisci firme…") { editor = .signatures }
                 Button("Rubrica…") { editor = .contacts }
+                Button("Regole antispam…") { editor = .spamRules }
             } label: { Label("Archivio e profili",systemImage:"ellipsis.circle") }
         }
         .sheet(item: $editor) { item in
@@ -330,8 +378,16 @@ struct Reader: View {
             case .profiles: ProfilesForm(store:store,edit:editProfile)
             case .contacts: ContactsForm()
             case .signatures: SignaturesForm(store:store)
+            case .spamRules: SpamRulesForm(store:store)
             }
         }
+        .confirmationDialog("Segna come spam",isPresented:$store.confirmSpam,titleVisibility:.visible) {
+            if let sender = store.spamSender {
+                Button("Solo il mittente: " + sender) { store.classifySpam(true,scope:.sender) }
+                Button("Tutto il dominio: " + String(sender.split(separator:"@").last ?? "")) { store.classifySpam(true,scope:.domain) }
+            }
+            Button("Annulla",role:.cancel) {}
+        } message: { Text("Il messaggio verrà spostato nella cartella Spam. La regola vale per questo account in MailGeek e si applica alla posta in arrivo durante l’aggiornamento.") }
         .confirmationDialog("Inoltrare anche gli allegati?",isPresented:$confirmForwardAttachments,titleVisibility:.visible) {
             Button("Con allegati") { finishForward(includeAttachments:true) }
             Button("Senza allegati") { finishForward(includeAttachments:false) }
@@ -349,5 +405,37 @@ struct Reader: View {
             Button("Annulla", role: .cancel) {}
         } message: { Text(store.visible.first(where: { $0.id == store.selected })?.subject ?? "") }
         .alert("MailGeek", isPresented: Binding(get: {store.error != nil}, set: { if !$0 { store.error = nil } })) { Button("OK") { store.error = nil } } message: { Text(store.error ?? "") }
+    }
+}
+
+struct SpamRulesForm: View {
+    @ObservedObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("Regole antispam").font(.title2.bold())
+            Text("Le regole valgono in MailGeek per l’account indicato. Un mittente consentito prevale sul blocco del suo dominio. Le regole vengono applicate alla posta in arrivo quando aggiorni la posta.").foregroundStyle(.secondary)
+            if store.spamRules.isEmpty { Text("Nessuna regola salvata.").frame(maxHeight:.infinity) }
+            else {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:12) {
+                        ForEach(store.spamRules) { rule in
+                            HStack {
+                                VStack(alignment:.leading,spacing:3) {
+                                    Text((rule.blocked ? "Blocca " : "Consenti ") + (rule.scope == .domain ? "dominio " : "mittente ") + rule.value)
+                                    Text(store.profiles.first(where:{ rule.belongs(to:$0) })?.displayName ?? "Account non più disponibile")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Rimuovi") { store.removeSpamRule(rule.id) }
+                                    .disabled(store.busy || store.moving)
+                            }
+                            Divider()
+                        }
+                    }
+                }
+            }
+            HStack { Spacer(); Button("Chiudi") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }.padding(20).frame(width:580,height:420)
     }
 }

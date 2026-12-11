@@ -85,9 +85,21 @@ struct ProfileForm: View {
                     }
                     ForEach(boxes) { box in Text(box.title).tag(Optional(box.name)) }
                 }
+                specialFolder("Spam",selection:$p.junkMailbox)
+                specialFolder("Cestino",selection:$p.trashMailbox)
+                specialFolder("Archivio",selection:$p.archiveMailbox)
                 if boxes.isEmpty { Text("Verifica l’account per caricare le cartelle IMAP.").font(.caption) }
             }
         }.padding()
+    }
+    private func specialFolder(_ title: String, selection: Binding<String?>) -> some View {
+        Picker(title,selection:selection) {
+            Text("Rilevamento automatico").tag(nil as String?)
+            if let saved = selection.wrappedValue, !boxes.contains(where:{ $0.name == saved }) {
+                Text(IMAPFolder(name:saved).title).tag(Optional(saved))
+            }
+            ForEach(boxes.filter { $0.name.uppercased() != "INBOX" }) { box in Text(box.title).tag(Optional(box.name)) }
+        }
     }
     private func save(asDraft: Bool) {
         do { try store.store(p, secrets: secret, previous: original, asDraft: asDraft, sessionOnly: sessionOnly); dismiss() }
@@ -113,6 +125,8 @@ struct ProfileForm: View {
                         })) { Text("IMAP").tag(true); Text("POP3").tag(false) }
                         TextField(p.usesIMAP ? "Server IMAP" : "Server POP3", text: $p.popHost)
                         TextField("Porta TLS", value: $p.popPort, format: .number.grouping(.never))
+                        Text("Ricezione con TLS diretto: normalmente IMAP 993 o POP3 995. STARTTLS e OAuth2 non sono supportati.")
+                            .font(.caption).foregroundStyle(.secondary)
                         TextField("Nome utente", text: $p.popUser)
                         SecureField("Password", text: Binding(get: { secret.pop }, set: {
                             secret.pop = $0; p.incomingCheckedAt = nil; incomingIssue = ""; boxes = []
@@ -197,7 +211,9 @@ struct ProfileForm: View {
         .onChange(of:[p.popHost,String(p.popPort),p.popUser,String(p.usesIMAP)]) { _ in
             p.incomingCheckedAt = nil; incomingIssue = ""; boxes = []
         }
-        .onChange(of:[p.popHost,p.popUser,String(p.usesIMAP)]) { _ in p.sentMailbox = nil }
+        .onChange(of:[p.popHost,p.popUser,String(p.usesIMAP)]) { _ in
+            p.sentMailbox = nil; p.junkMailbox = nil; p.trashMailbox = nil; p.archiveMailbox = nil
+        }
         .onChange(of:[p.smtpHost,String(p.smtpPort),String(p.smtpAuth),String(p.smtpStartTLS),p.smtpUser.isEmpty ? p.popUser : p.smtpUser]) { _ in
             p.smtpCheckedAt = nil; smtpIssue = ""
         }
@@ -405,7 +421,7 @@ struct ComposeForm: View {
         .onAppear { loadSenders(); if draft.transmitting { problem = "Invio interrotto. Verifica la consegna prima di riprovare." } }
         .onChange(of:draft) { _ in
             guard !finished && !sending else { return }
-            do { try persist() } catch { problem = error.localizedDescription }
+            store.scheduleDraft(draft) { problem = $0.localizedDescription }
         }
         .dropDestination(for:URL.self) { urls,_ in
             guard !urls.isEmpty && !draft.submitted && !draft.transmitting && !sending && !importing else { return false }

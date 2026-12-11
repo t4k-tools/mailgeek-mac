@@ -1,8 +1,8 @@
 import Foundation
 import AppKit
 
-private enum Packet { case line(String), bytes(Data) }
-private final class Fixture: LiteralWire {
+enum Packet { case line(String), bytes(Data) }
+final class Fixture: LiteralWire {
     let packets: [Packet]
     var position = 0, commands = [String]()
     init(_ packets: [Packet]) { self.packets = packets }
@@ -16,8 +16,40 @@ private final class Fixture: LiteralWire {
         position += 1; return d
     }
 }
-private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) throws {
+func check(_ condition: @autoclosure () throws -> Bool, _ why: String) throws {
     guard try condition() else { throw MailError("Test fallito · " + why) }
+}
+func waitForFixture(_ semaphore: DispatchSemaphore) -> Bool {
+    semaphore.wait(timeout:.now() + 5) == .success
+}
+final class FixtureGate: LiteralWire {
+    let base: Fixture
+    let trigger: String
+    let entered = DispatchSemaphore(value:0), resume = DispatchSemaphore(value:0)
+    private(set) var cancelled = false
+    init(_ base: Fixture, trigger: String) { self.base = base; self.trigger = trigger }
+    func write(_ command: String) throws {
+        try base.write(command)
+        if command.contains(trigger) {
+            let control = MailOperation.current
+            let registration = control?.onCancel { self.cancelled = true; self.resume.signal() }
+            defer { if let registration { control?.removeHandler(registration) } }
+            entered.signal()
+            guard waitForFixture(resume) else { throw MailError("Timeout test rete sospesa") }
+            try control?.check()
+        }
+    }
+    func line() throws -> Data { try base.line() }
+    func bytes(_ count: Int) throws -> Data { try base.bytes(count) }
+    func waitUntilEntered() async throws {
+        let started = await Task.detached { waitForFixture(self.entered) }.value
+        try check(started,"comando sospeso raggiunto")
+    }
+}
+@MainActor func eventually(_ condition: () -> Bool) async throws {
+    let end = Date().addingTimeInterval(5)
+    while !condition() && Date() < end { try await Task.sleep(nanoseconds:1_000_000) }
+    try check(condition(),"operazione asincrona completata entro il limite")
 }
 @main struct Checks {
     static let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -130,7 +162,7 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
         } catch { try check(error.localizedDescription == "Cestino non disponibile" && store.visible.count == 2, "archivio conservato dopo errore") }
         let trash = directory.appendingPathComponent("Cestino-di-prova.eml")
         try store.trashArchivedMessage { try fm.moveItem(at:$0,to:trash) }
-        try check(store.visible.count == 1 && store.selected == nil && store.raw == nil, "elenco e anteprima dopo rimozione")
+        try check(store.visible.count == 1 && store.selected == store.visible.first?.id && store.raw == nil, "selezione del messaggio rimasto dopo rimozione")
         try check(try Data(contentsOf:trash) == mail && archiveRows(root).map { $0.url?.lastPathComponent } == ["b.txt"], "spostamento del solo file selezionato")
         print("OK · messaggio archiviato in Cestino simulato e archivio riletto")
     }
@@ -575,14 +607,17 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
         }
         let raw = Data("Subject: Seconda\r\nContent-Type: text/html\r\n\r\n<p>corpo secondo</p>".utf8)
         let read = Fixture([.line("* PREAUTH"),.line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M1 OK"),
-                            .line("* 200 FETCH (UID 97 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK")])
+                            .line("* 200 FETCH (UID 97 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK"),
+                            .line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M3 OK"),.line("M4 OK")])
         let search = Fixture([.line("* PREAUTH"),.line("* LIST () \"/\" \"Archivio\""),.line("M1 OK"),
                               .line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 18]"),.line("M2 OK"),.line("+ testo"),.line("* SEARCH 1 2"),.line("M3 OK"),
                               .line("* 1 FETCH (UID 1 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(older.count)}"),.bytes(older),.line(" BODYSTRUCTURE (\"APPLICATION\" \"PDF\" (\"NAME\" \"ricevuta.pdf\")))"),
                               .line("* 2 FETCH (UID 2 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(newer.count)}"),.bytes(newer),.line(" BODYSTRUCTURE (\"TEXT\" \"PLAIN\"))"),.line("M4 OK"),
                               .line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M5 OK")])
         var channels = [first.id:[list(older)],second.id:[list(newer),read,search]]
+        let channelLock = NSLock()
         let store = Store(defaults:defaults,shelf:DraftShelf(root:root.appendingPathComponent("Drafts")),appDirectory:root,openIMAP:{ profile,_ in
+            channelLock.lock(); defer { channelLock.unlock() }
             guard channels[profile.id]?.isEmpty == false else { throw MailError("Casella offline simulata") }
             return try IMAP(channels[profile.id]!.removeFirst(),user:"",password:"")
         })
@@ -598,7 +633,10 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
         while store.raw == nil && store.error == nil && Date() < deadline {
             try await Task.sleep(nanoseconds:1_000_000)
         }
+        while store.markingRead && Date() < deadline { try await Task.sleep(nanoseconds:1_000_000) }
         try check(store.raw == raw && store.formattedBody?.text == "corpo secondo","lettura dal secondo account")
+        try check(store.selectedRow?.unread == false && store.inbox[1].unread == true &&
+                  read.commands.contains("M4 UID STORE 97 +FLAGS.SILENT (\\Seen)"),"apertura nell’arrivo unificato segna letto solo l’account selezionato")
         var draft = Draft()
         store.prepareReplySender(&draft)
         try check(draft.senderID == second.id && draft.signature == signature.text,"risposta con il profilo e la firma di ricezione")
@@ -654,7 +692,7 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
         let dir = directory.appendingPathComponent("Nested")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
         try Data(nestedMail().utf8).write(to:dir.appendingPathComponent("nested.eml"))
-        try check(try archiveRows(dir).first?.hasAttachments == true,"allegato annidato oltre 128 KiB presente prima di aprire il file")
+        try check(try archiveRows(dir).first?.attachmentStatusKnown == false,"archivio indicizzato dalle intestazioni senza scaricare il corpo")
         let plain = #"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1)"#
         let graphic = #"("IMAGE" "PNG" ("NAME" "logo.png") "<logo>" NIL "BASE64" 4 NIL ("INLINE" ("FILENAME" "logo.png")))"#
         let pdf = #"("APPLICATION" "PDF" NIL NIL NIL "BASE64" 4 NIL ("ATTACHMENT" ("FILENAME*0*" "UTF-8''report.pdf")))"#
@@ -675,8 +713,8 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
             .line(" BODYSTRUCTURE ("+plain+graphic+" \"RELATED\"))"),.line("M2 OK")])
         try check(try IMAP(fixture,user:"",password:"").list("INBOX",limit:50).rows.first?.hasAttachments == false,"elenco IMAP non segnala logo inline")
         let popHeader = ["Content-Type: multipart/alternative; boundary=a", "", "."]
-        let pop = Fixture((["+OK", "+OK", "+OK", "+OK", "1 uid", ".", "+OK"] + popHeader + ["+OK"] + nestedMail().components(separatedBy:"\r\n") + [".", "+OK"]).map(Packet.line))
-        try check(try POP(pop,user:"u",password:"p").list(limit:50).rows.first?.hasAttachments == true,"elenco POP rileva allegati annidati con RETR")
+        let pop = Fixture((["+OK", "+OK", "+OK", "+OK", "1 uid", ".", "+OK"] + popHeader + ["+OK"]).map(Packet.line))
+        try check(try POP(pop,user:"u",password:"p").list(limit:50).rows.first?.attachmentStatusKnown == false && !pop.commands.contains(where:{ $0.hasPrefix("RETR") }),"elenco POP non scarica il corpo per controllare gli allegati")
         print("OK · allegati annidati locali, IMAP e POP; loghi HTML esclusi da filtro e inoltro")
     }
 
@@ -731,9 +769,683 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ why: String) t
         print("OK · isolamento Portachiavi, sezioni INI, inoltri opzionali e destinazione originale degli inviati")
     }
 
+    @MainActor static func checkUnavailableArchive() async throws {
+        let suite = "mailgeek.archive.recovery." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:suite)!
+        defer { prefs.removePersistentDomain(forName:suite) }
+        let fm = FileManager.default
+        let root = directory.appendingPathComponent("ArchiveRecovery")
+        let adjacent = root.appendingPathComponent("Save")
+        let missing = root.appendingPathComponent("DiscoScollegato/Save")
+        try fm.createDirectory(at:adjacent,withIntermediateDirectories:true)
+        let bytes = Data("Subject: Archivio sintetico\r\n\r\nTesto".utf8)
+        try bytes.write(to:adjacent.appendingPathComponent("locale.eml"))
+        prefs.set(missing.path,forKey:"archive")
+        prefs.set(true,forKey:"removedLastProfile")
+        let shelf = DraftShelf(root:root.appendingPathComponent("Drafts"))
+        func waitForScan(_ store: Store) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while store.scanning {
+                guard Date() < deadline else { throw MailError("Timeout scansione archivio di test") }
+                try await Task.sleep(nanoseconds:1_000_000)
+            }
+        }
+        let store = Store(defaults:prefs,shelf:shelf,appDirectory:root)
+        try await waitForScan(store)
+        try check(store.archiveProblem?.contains("disco esterno") == true && store.error == nil,"archivio assente con avviso recuperabile, senza errore modale")
+        try check(store.root?.path == missing.path && prefs.string(forKey:"archive") == missing.path && store.archived.isEmpty,"percorso conservato senza sostituzione automatica con Save adiacente")
+        let reopened = Store(defaults:prefs,shelf:shelf,appDirectory:root)
+        try await waitForScan(reopened)
+        try check(reopened.root?.path == missing.path && reopened.archiveProblem != nil,"archivio mancante conservato dopo il riavvio")
+        try fm.createDirectory(at:missing,withIntermediateDirectories:true)
+        let original = missing.appendingPathComponent("lettera.eml")
+        try bytes.write(to:original)
+        store.refresh()
+        try await waitForScan(store)
+        try check(store.archiveProblem == nil && store.archived.count == 1 && store.status == "Archivio locale disponibile.","Riprova recupera archivio ricollegato e rimuove avviso")
+        let previous = store.archived
+        store.scan(root.appendingPathComponent("CartellaInesistente"))
+        try await waitForScan(store)
+        try check(store.error != nil && store.archiveProblem == nil && store.root?.path == missing.path && store.archived == previous && prefs.string(forKey:"archive") == missing.path,"nuova scelta fallita conserva archivio valido e impostazioni")
+        store.error = nil
+        store.scan(adjacent)
+        try await waitForScan(store)
+        try check(store.archiveProblem == nil && store.root?.path == adjacent.path && prefs.string(forKey:"archive") == adjacent.path && store.archived.first?.subject == "Archivio sintetico","nuovo archivio persistito solo dopo scansione riuscita")
+        try check(try Data(contentsOf:original) == bytes,"vecchio archivio conservato dopo cambio esplicito")
+        let invalid = root.appendingPathComponent("SaveFile")
+        try bytes.write(to:invalid)
+        prefs.set(invalid.path,forKey:"archive")
+        let fileStore = Store(defaults:prefs,shelf:shelf,appDirectory:root)
+        try await waitForScan(fileStore)
+        try check(fileStore.archiveProblem != nil && fileStore.error == nil && prefs.string(forKey:"archive") == invalid.path,"percorso non cartella segnalato senza cancellarlo")
+        try check(try Data(contentsOf:invalid) == bytes,"file al percorso non valido conservato")
+        prefs.removeObject(forKey:"archive")
+        let fresh = Store(defaults:prefs,shelf:shelf,appDirectory:root.appendingPathComponent("SenzaArchivio"))
+        try check(fresh.root == nil && fresh.archiveProblem == nil && fresh.error == nil,"archivio facoltativo assente senza avviso")
+        print("OK · archivio non disponibile, percorso conservato, ricollegamento e scelta esplicita")
+    }
+
+    @MainActor static func checkAccountFolders() async throws {
+        let suite = "mailgeek.folders.test." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:suite)!
+        defer { prefs.removePersistentDomain(forName:suite) }
+        var profile = Profile.newIMAP
+        profile.popHost = "imap.example.test"; profile.popUser = "test@example.test"
+        func listing(_ personal: String = "Progetti", inbox: Bool = false) -> Fixture {
+            Fixture([.line("* PREAUTH pronto"),.line(#"* LIST () "/" INBOX"#),
+                     .line(#"* LIST (\Sent) "/" Sent"#),
+                     .line("* LIST () \"/\" \"" + personal + "\""),.line("M1 OK")] +
+                    (inbox ? [.line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 1]"),.line("M2 OK")] : []))
+        }
+        var sessions = [listing(inbox:true)]
+        let store = Store(defaults:prefs,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            guard !sessions.isEmpty else { throw MailError("Server di test non disponibile") }
+            return try IMAP(sessions.removeFirst(),user:"",password:"")
+        })
+        try store.saveProfiles([profile])
+        store.select(.inbox(profile.id))
+        store.select(.drafts)
+        let deadline = Date().addingTimeInterval(5)
+        while store.loadingMailboxes.contains(profile.id) {
+            guard Date() < deadline else { throw MailError("Timeout caricamento cartelle") }
+            try await Task.sleep(nanoseconds:1_000_000)
+        }
+        try check(store.mailboxes[profile.id]?.count == 3 && store.folder == .drafts && store.inbox.isEmpty,
+                  "cartelle pubblicate anche dopo passaggio alle bozze, senza ripristinare la vecchia vista")
+        let reopened = Store(defaults:prefs,shelf:testShelf,appDirectory:directory)
+        try check(reopened.mailboxes[profile.id]?.count == 3 && reopened.expandedAccounts.contains(profile.id),
+                  "cartelle e account aperti disponibili al riavvio senza accesso al server")
+        await store.loadMailboxes(profile,force:true)
+        try check(store.mailboxIssues[profile.id] != nil && store.mailboxes[profile.id]?.count == 3 && !store.loadingMailboxes.contains(profile.id),
+                  "errore visibile, fine caricamento e conservazione dell'elenco precedente")
+        sessions = [listing("Clienti")]
+        await store.loadMailboxes(profile,force:true)
+        try check(store.mailboxIssues[profile.id] == nil && store.mailboxes[profile.id]?.contains { $0.name == "Clienti" } == true && store.folder == .drafts,
+                  "riprova aggiorna le cartelle senza cambiare selezione")
+        profile.name = "Nuovo nome"
+        try store.saveProfiles([profile])
+        try check(store.mailboxes[profile.id]?.count == 3,"rinomina conserva cache dello stesso account")
+        profile.popHost = "altro.example.test"
+        try store.saveProfiles([profile])
+        try check(store.mailboxes[profile.id] == nil,"cambio server invalida cache")
+        let empty = Store(defaults:prefs,shelf:testShelf,appDirectory:directory)
+        try check(empty.mailboxes.isEmpty,"cache invalidata anche su disco")
+        sessions = [listing("Altro")]
+        await store.loadSidebarMailboxes()
+        try check(store.mailboxes[profile.id]?.contains { $0.name == "Altro" } == true,"caricamento dedicato all'avvio senza aprire Arrivo")
+        try store.deleteProfile(profile.id,removeSecrets:{ _ in })
+        try check(store.mailboxes.isEmpty && store.mailboxIssues.isEmpty,"rimozione account elimina solo la relativa cache")
+
+        // Una risposta del vecchio server non deve ricomparire dopo la modifica del profilo.
+        let entered = DispatchSemaphore(value:0), resume = DispatchSemaphore(value:0)
+        let delayed = Store(defaults:prefs,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            entered.signal(); resume.wait()
+            return try IMAP(listing("Vecchio"),user:"",password:"")
+        })
+        try delayed.saveProfiles([profile])
+        let pending = Task { await delayed.loadMailboxes(profile) }
+        let started = await Task.detached { waitForFixture(entered) }.value
+        guard started else { resume.signal(); throw MailError("Timeout sessione ritardata") }
+        var changed = profile; changed.popUser = "altro@example.test"
+        try delayed.saveProfiles([changed]); resume.signal()
+        await pending.value
+        try check(delayed.mailboxes.isEmpty && delayed.loadingMailboxes.isEmpty,"risposta obsoleta scartata dopo cambio identita account")
+        print("OK · cartelle account indipendenti dalla vista, cache, errore, riprova e risposte obsolete")
+    }
+
+    static func checkIdentityMigration() throws {
+        let first = UUID(), second = UUID(), session = UUID(), noPassword = UUID()
+        func encoded(_ records: [[String:Any]]) throws -> Data {
+            try JSONSerialization.data(withJSONObject:records,options:.sortedKeys)
+        }
+        let source: [String:Any] = ["profiles":try encoded([
+            ["id":first.uuidString,"name":"Originale"], ["id":second.uuidString,"name":"Secondo"],
+            ["id":session.uuidString,"sessionPasswordsOnly":true], ["id":noPassword.uuidString,"hasStoredPasswords":false]
+        ]), "signatures":try encoded([["id":first.uuidString,"text":"Firma"]]),
+           "archive":"/example/Save", "contacts":"Contatti sintetici", "reader.sidebarWidth":238]
+        let target: [String:Any] = ["profiles":try encoded([["id":first.uuidString,"name":"Aggiornato"]]),"reader.sidebarWidth":300]
+        let plan = try MigrationPlan(source:source,destination:target)
+        let profiles = try JSONSerialization.jsonObject(with:plan.settings["profiles"] as! Data) as! [[String:Any]]
+        try check(profiles.count == 4 && profiles[0]["name"] as? String == "Aggiornato","migrazione preserva identita, record mancanti e modifiche recenti")
+        try check(plan.settings["archive"] as? String == "/example/Save" && plan.settings["contacts"] as? String == "Contatti sintetici" && plan.settings["reader.sidebarWidth"] as? Int == 300,"percorso archivio e contatti copiati, preferenze recenti preservate")
+        try check(Set(plan.accounts) == [first,second],"password di sessione e profili senza credenziali esclusi dal trasferimento")
+        let changedEndpoint = try MigrationPlan(source:source,destination:["profiles":try encoded([["id":first.uuidString,"popHost":"altro.example.test"]])])
+        try check(Set(changedEndpoint.accounts) == [second] && changedEndpoint.credentialsToReview == 1,"vecchie password mai assegnate a un server modificato")
+        let bytes = try encoded([[:]]) // Un dato non segreto, usato solo per verificare la validazione.
+        let secret = Data(#"{"pop":"synthetic-pop","smtp":"synthetic-smtp"}"#.utf8)
+        var saved = [first:secret], reads = [UUID]()
+        let copied = try plan.transferPasswords(existing:{ saved[$0] != nil },read:{ id in reads.append(id); return secret },insert:{ saved[$0] = $1 })
+        try check(copied == 1 && reads == [second] && saved[second] == secret,"copie credenziali senza sovrascrivere voci gia presenti")
+        let again = try plan.transferPasswords(existing:{ saved[$0] != nil },read:{ _ in throw MailError("Lettura inattesa") },insert:{ _,_ in throw MailError("Scrittura inattesa") })
+        try check(again == 0,"migrazione ripetibile senza rileggere i vecchi segreti")
+        do {
+            _ = try plan.transferPasswords(existing:{ _ in false },read:{ _ in throw MailError("Consenso negato") },insert:{ _,_ in throw MailError("Scrittura inattesa") })
+            throw MailError("Errore ignorato")
+        } catch { try check(error.localizedDescription == "Consenso negato","rifiuto Portachiavi interrompe il trasferimento") }
+        do {
+            _ = try plan.transferPasswords(existing:{ _ in false },read:{ _ in bytes },insert:{ _,_ in throw MailError("Scrittura inattesa") })
+            throw MailError("Formato ignorato")
+        } catch { try check(error is MigrationIssue,"credenziali malformate non copiate") }
+        do {
+            _ = try MigrationPlan(source:["profiles":Data("corrotto".utf8)],destination:[:])
+            throw MailError("Preferenze corrotte accettate")
+        } catch { try check(!(error is MailError),"preferenze corrotte rifiutate") }
+        try check(Secrets.query(first)[kSecAttrService as String] as? String == "local.gm.MailGeek","app usa soltanto il servizio MailGeek")
+        let repeated = try MigrationPlan(source:source,destination:plan.settings)
+        let repeatedProfiles = try JSONSerialization.jsonObject(with:repeated.settings["profiles"] as! Data) as! [[String:Any]]
+        try check(repeatedProfiles.count == 4 && repeatedProfiles[0]["name"] as? String == "Aggiornato","riavvio migrazione senza duplicazioni dei profili")
+        let completed = try MigrationPlan(source:source,destination:[MigrationPlan.completionKey:true,"profiles":try encoded([])])
+        try check(completed.accounts.isEmpty && (try JSONSerialization.jsonObject(with:completed.settings["profiles"] as! Data) as! [[String:Any]]).isEmpty,"migrazione completata non ripristina account eliminati successivamente")
+        print("OK · nuova identita MailGeek e migrazione esterna senza sovrascrivere password o dati")
+    }
+
+    @MainActor static func checkSpam() async throws {
+        var p = Profile.newIMAP
+        p.popHost = "imap.example.test"; p.popUser = "me"; p.name = "Spam test"
+        let block = SpamRule(profile:p,sender:"bad@example.test",scope:.domain,blocked:true)
+        let allow = SpamRule(profile:p,sender:"good@example.test",scope:.sender,blocked:false)
+        try check(SpamRule.decision("Bad <bad@example.test>",profile:p,rules:[block,allow]) == true,"dominio bloccato")
+        try check(SpamRule.decision("Good <GOOD@example.test>",profile:p,rules:[block,allow]) == false,"eccezione del mittente")
+        for from in ["bad@otherexample.test","bad@sub.example.test","bad@example.test.evil","bad@example.test, good@example.test"] {
+            try check(SpamRule.decision(from,profile:p,rules:[block,allow]) == nil,"nessun blocco per sottostringhe o mittenti ambigui")
+        }
+        var changed = p; changed.popHost = "other.example.test"
+        try check(SpamRule.decision("bad@example.test",profile:changed,rules:[block]) == nil,"regole isolate dal server originale")
+        let subject = "***SPAM***  Verifica l’indirizzo"
+        try check(SpamRule.cleanSubject(subject) == "Verifica l’indirizzo","rimozione prefisso completo")
+        try check(SpamRule.cleanSubject("Re: ***SPAM*** testo") == "Re: ***SPAM*** testo","solo prefisso iniziale")
+        func selection(_ validity: Int) -> [Packet] {
+            [.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY \(validity)]"),
+             .line(#"* OK [PERMANENTFLAGS (\Seen \*)]"#)]
+        }
+        func operation(_ validity: Int, _ uid: Int, _ newValidity: Int, _ newUID: Int) -> Fixture {
+            Fixture([.line("* PREAUTH ready")] + selection(validity) + [
+                .line("M1 OK"),.line("M2 OK"),.line("M3 OK")
+            ] + selection(validity) + [.line("M4 OK"),.line("* CAPABILITY IMAP4rev1 MOVE"),.line("M5 OK"),
+                .line("M6 OK [COPYUID \(newValidity) \(uid) \(newUID)]")])
+        }
+        let spam = operation(72,97,73,5), ham = operation(73,5,72,100)
+        var wires = [spam,ham]
+        let suite = "mailgeek.spam." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        try store.saveProfiles([p])
+        store.mailboxes[p.id] = [IMAPFolder(name:"INBOX"),IMAPFolder(name:"Junk",specialUse:.junk)]
+        let raw = Data("From: Bad <bad@example.test>\r\nSubject: \(subject)\r\n\r\nTest".utf8)
+        store.folder = .inbox(p.id); store.inbox = [Row("72/97",Letter(raw))]
+        store.selected = "72/97"; store.raw = raw; store.total = 1
+        store.classifySpam(true,scope:.domain)
+        for _ in 0..<500 where store.moving { try await Task.sleep(nanoseconds:10_000_000) }
+        try check(!store.moving && store.error == nil && store.inbox.isEmpty && store.spamRules.count == 1,"spostamento e regola dopo successo")
+        try check(spam.commands.contains("M2 UID STORE 97 -FLAGS.SILENT ($NotJunk)") && spam.commands.contains("M3 UID STORE 97 +FLAGS.SILENT ($Junk)"),"segnalazione spam esclusiva")
+        store.folder = .mailbox(p.id,"Junk"); store.inbox = [Row("73/5",Letter(raw))]
+        store.selected = "73/5"; store.raw = raw; store.total = 1
+        store.classifySpam(false)
+        for _ in 0..<500 where store.moving { try await Task.sleep(nanoseconds:10_000_000) }
+        try check(!store.moving && store.error == nil && store.spamRules.count == 2 && store.inbox.isEmpty,"ripristino e eccezione sul dominio")
+        try check(ham.commands.contains("M3 UID STORE 5 +FLAGS.SILENT ($NotJunk)") && ham.commands.contains("M6 UID MOVE 5 \"INBOX\""),"non spam comunicato e spostato in Arrivo")
+        let reopened = Store(defaults:defaults,shelf:testShelf,appDirectory:directory)
+        try check(reopened.spamRules.count == 2 && reopened.subject(subject,from:"bad@example.test",profile:p) == "Verifica l’indirizzo","persistenza e oggetto corretto dopo riavvio")
+        let unsupported = Fixture([.line("* PREAUTH ready"),.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M1 OK")])
+        try check(try !IMAP(unsupported,user:"",password:"").classifySpam("72/97",folder:"INBOX",spam:true),"server senza keyword rilevato")
+        try check(unsupported.commands.count == 1,"nessun STORE senza supporto persistente")
+        let stale = Fixture([.line("* PREAUTH ready")] + selection(74) + [.line("M1 OK")])
+        do {
+            _ = try IMAP(stale,user:"",password:"").classifySpam("72/97",folder:"INBOX",spam:true)
+            throw MailError("UID obsoleto accettato")
+        } catch { try check(stale.commands.count == 1 && error.localizedDescription.contains("cartella è cambiata"),"classificazione protetta da UIDVALIDITY") }
+        // A subsequent refresh must filter matches outside the currently visible page.
+        defaults.set(try JSONEncoder().encode([block,allow]),forKey:"spamRules")
+        let header = Data("From: Bad <bad@example.test>\r\nSubject: filtered\r\n\r\n".utf8)
+        let filtering = Fixture([.line("* PREAUTH ready"),
+            .line(#"* LIST (\Junk) "/" "Junk""#),.line("M1 OK")
+        ] + selection(72) + [.line("M2 OK"),.line("* SEARCH 97"),.line("M3 OK"),
+            .line("* 1 FETCH (UID 97 FLAGS () BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)] {\(header.count)}"),
+            .bytes(header),.line(")"),.line("M4 OK")
+        ] + selection(72) + [.line("M5 OK"),.line("M6 OK"),.line("M7 OK")
+        ] + selection(72) + [.line("M8 OK"),.line("* CAPABILITY IMAP4rev1 MOVE"),.line("M9 OK"),.line("M10 OK [COPYUID 73 97 6]"),
+            .line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M11 OK")])
+        let page = Fixture([.line("* PREAUTH ready"),.line(#"* LIST (\Junk) "/" "Junk""#),.line("M1 OK"),
+            .line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M2 OK"),
+            .line("* 1 FETCH (UID 97 FLAGS () BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)] {\(header.count)}"),
+            .bytes(header),.line(")"),.line("M3 OK")])
+        var filterSessions = [page,filtering]
+        let refresh = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(filterSessions.removeFirst(),user:"",password:"")
+        })
+        refresh.folder = .inbox(p.id); refresh.refresh()
+        for _ in 0..<500 where refresh.busy || !refresh.filteringSpam.isEmpty { try await Task.sleep(nanoseconds:10_000_000) }
+        try check(!refresh.busy && refresh.error == nil && refresh.total == 0,"regole applicate al successivo aggiornamento")
+        try check(filtering.commands.contains("M10 UID MOVE 97 \"Junk\""),"risultato della ricerca spostato nello spam")
+        let rejected = Fixture([.line("* PREAUTH ready")] + selection(72) + [.line("M1 OK"),.line("M2 NO permission denied")])
+        let failed = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(rejected,user:"",password:"")
+        })
+        failed.mailboxes[p.id] = store.mailboxes[p.id]
+        failed.folder = .inbox(p.id); failed.inbox = [Row("72/97",Letter(raw))]
+        failed.selected = "72/97"; failed.raw = raw
+        let before = defaults.data(forKey:"spamRules")
+        failed.classifySpam(true)
+        for _ in 0..<500 where failed.moving { try await Task.sleep(nanoseconds:10_000_000) }
+        try check(failed.error != nil && failed.inbox.count == 1 && defaults.data(forKey:"spamRules") == before,"fallimento senza salvare regole o nascondere messaggi")
+        print("OK · spam per mittente/dominio, eccezioni, keyword IMAP, ripristino, oggetto e persistenza")
+    }
+    @MainActor static func checkReadOnOpen() async throws {
+        let suite = "mailgeek.read-on-open." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var p = Profile.newIMAP
+        p.popHost = "imap.example.test"; p.popUser = "reader"
+        let raw = Data("From: sender@example.test\r\nSubject: Lettura\r\n\r\nMessaggio di prova".utf8)
+        let selection: [Packet] = [.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 72]")]
+        for mode in ["inbox","mailbox","search","alreadySeen","markRejected","readRejected"] {
+            var packets: [Packet] = [.line("* PREAUTH ready")] + selection + [.line("M1 OK")]
+            if mode == "readRejected" { packets += [.line("M2 NO missing message")] }
+            else {
+                packets += [.line("* 1 FETCH (UID 97 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK")]
+                if mode != "alreadySeen" {
+                    packets += selection + [.line("M3 OK"),.line(mode == "markRejected" ? "M4 NO read only" : "M4 OK")]
+                }
+            }
+            let channel = Fixture(packets)
+            let refreshChannel = Fixture([.line("* PREAUTH ready"),.line("M1 OK")] + selection + [.line("M2 OK"),
+                .line("* 1 FETCH (UID 97 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM)] {\(raw.count)}"),
+                .bytes(raw),.line(")"),.line("M3 OK")])
+            var channels = [channel,refreshChannel]
+            let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+                guard !channels.isEmpty else { throw MailError("Connessione imprevista") }
+                return try IMAP(channels.removeFirst(),user:"",password:"")
+            })
+            store.profiles = [p]
+            let mailbox = mode == "mailbox" || mode == "search" ? "Archivio" : "INBOX"
+            if mode == "search" { store.folder = .globalSearch }
+            else { store.folder = mailbox == "INBOX" ? .inbox(p.id) : .mailbox(p.id,mailbox) }
+            var row = Row("72/97",Letter(raw)); row.unread = mode != "alreadySeen"
+            if mode == "search" { row.origin = RemoteMailbox(account:p.id,name:mailbox) }
+            store.inbox = [row]; store.selected = row.id
+            store.read(row.id)
+            let deadline = Date().addingTimeInterval(5)
+            while store.raw == nil && store.error == nil && Date() < deadline {
+                try await Task.sleep(nanoseconds:1_000_000)
+            }
+            while store.markingRead && Date() < deadline { try await Task.sleep(nanoseconds:1_000_000) }
+            let stores = channel.commands.filter { $0.contains("UID STORE") }
+            if mode == "readRejected" {
+                try check(store.raw == nil && store.selectedRow?.unread == true && store.error != nil && stores.isEmpty,"lettura fallita non segna il messaggio come letto")
+            } else if mode == "markRejected" {
+                try check(store.raw == raw && store.selectedRow?.unread == true && store.error?.contains("Messaggio aperto") == true,"corpo disponibile e pallino conservato se il server rifiuta Seen")
+            } else {
+                try check(store.raw == raw && store.selectedRow?.unread == false && store.error == nil,"pallino rimosso dopo apertura: " + mode)
+                if mode == "alreadySeen" { try check(stores.isEmpty,"nessuna scrittura per un messaggio già letto") }
+                else {
+                    try check(stores == ["M4 UID STORE 97 +FLAGS.SILENT (\\Seen)"] && channel.commands.contains("M3 SELECT \"" + mailbox + "\""),"Seen sulla cartella di provenienza: " + mode)
+                }
+                if mode == "inbox" {
+                    store.refresh()
+                    while store.busy && Date() < deadline { try await Task.sleep(nanoseconds:1_000_000) }
+                    try check(!store.busy && store.error == nil && store.selectedRow?.unread == false,"stato letto mantenuto dopo Aggiorna")
+                }
+            }
+        }
+        print("OK · apertura segna letto in Arrivo, cartelle, ricerca e arrivo unificato; aggiornamento e rifiuti server")
+    }
+    @MainActor static func checkSelectionAfterDelete() async throws {
+        let suite = "mailgeek.delete-selection." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var p = Profile.newIMAP
+        p.popHost = "imap.example.test"; p.popUser = "reader"
+        let detail = Data("Subject: Prima della cancellazione\r\n\r\nCorpo".utf8)
+        func row(_ n: Int, keep: Bool = true) -> Row {
+            var r = Row("5/\(n)",Letter(Data("Subject: \(keep ? "visibile" : "nascosta") \(n)\r\n\r\n".utf8)))
+            r.unread = false
+            return r
+        }
+        for mode in ["middle","last","only","filtered","changed","failed","delete","unified"] {
+            let removed = mode == "last" ? 3 : 2
+            let selection: [Packet] = [.line("* PREAUTH ready"),.line("* 3 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M1 OK"),
+                .line("* CAPABILITY MOVE UIDPLUS"),.line("M2 OK")]
+            let channel: Fixture
+            if mode == "delete" { channel = Fixture(selection + [.line("M3 OK"),.line("M4 OK")]) }
+            else { channel = Fixture(selection + [.line(mode == "failed" ? "M3 NO cannot move" : "M3 OK [COPYUID 8 \(removed) 20]")]) }
+            let first = Data("Subject: visibile 1\r\n\r\n".utf8), third = Data("Subject: visibile 3\r\n\r\n".utf8)
+            let reload = Fixture([.line("* PREAUTH ready"),.line("M1 OK"),.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK"),
+                .line("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(first.count)}"),.bytes(first),.line(")"),
+                .line("* 2 FETCH (UID 3 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(third.count)}"),.bytes(third),.line(")"),.line("M3 OK")])
+            var channels = [channel,reload]
+            let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+                guard !channels.isEmpty else { throw MailError("Connessione imprevista") }
+                return try IMAP(channels.removeFirst(),user:"",password:"")
+            })
+            store.profiles = [p]; store.folder = .inbox(p.id)
+            store.mailboxes[p.id] = [IMAPFolder(name:"Trash",specialUse:.trash)]
+            store.inbox = mode == "only" ? [row(2)] : [row(1),row(2),row(3)]
+            if mode == "filtered" { store.inbox = [row(1),row(2),row(3,keep:false),row(4)]; store.search = "visibile" }
+            if mode == "delete" { store.folder = .mailbox(p.id,"Trash") }
+            if mode == "unified" {
+                store.folder = .unified
+                store.inbox = store.inbox.map { original in
+                    var r = original; r.origin = RemoteMailbox(account:p.id,name:"INBOX"); return r
+                }
+            }
+            let originalID = store.inbox.first { $0.messageKey == "5/\(removed)" }!.id
+            store.selected = originalID; store.raw = detail; store.total = store.inbox.count
+            let changedID = store.inbox.first!.id
+            if mode == "delete" { store.deleteRemote() } else { store.move(to:"Trash") }
+            if mode == "changed" { store.selected = changedID; store.raw = detail }
+            let deadline = Date().addingTimeInterval(5)
+            while (store.moving || store.busy || store.collecting) && Date() < deadline {
+                try await Task.sleep(nanoseconds:1_000_000)
+            }
+            try check(!store.moving && !store.busy && !store.collecting,"operazione completata: " + mode)
+            if mode == "failed" {
+                try check(store.error != nil && store.selected == originalID && store.raw == detail && store.inbox.count == 3,"errore conserva messaggio, selezione e anteprima")
+            } else if mode == "changed" {
+                try check(store.error == nil && store.selected == changedID && store.raw == detail,"selezione cambiata durante lo spostamento conservata")
+            } else if mode == "only" {
+                try check(store.error == nil && store.selected == nil && store.raw == nil && store.inbox.isEmpty,"lista vuota senza selezione o vecchia anteprima")
+            } else {
+                let expected = mode == "last" ? "5/2" : mode == "filtered" ? "5/4" : "5/3"
+                try check(store.error == nil && store.selectedKey == expected && store.raw == nil && !store.inbox.contains(where:{ $0.id == originalID }),"vicino corretto dopo eliminazione: " + mode)
+            }
+        }
+        print("OK · selezione successiva dopo Cestino/eliminazione, ultima riga, filtri, arrivo unificato e operazioni fallite")
+    }
+    @MainActor static func checkOperationIsolation() async throws {
+        let suite = "mailgeek.operations." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var p = Profile.newIMAP; p.popHost = "imap.example.test"; p.popUser = "reader"
+        let selection: [Packet] = [.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]")]
+        let raw = Data("From: sender@example.test\r\nSubject: primo\r\n\r\nCorpo primo".utf8)
+        let other = Data("From: sender@example.test\r\nSubject: secondo\r\n\r\nCorpo secondo".utf8)
+        func reader(_ uid: Int, mark: Bool = false, data: Data? = nil) -> Fixture {
+            let data = data ?? raw
+            var packets: [Packet] = [.line("* PREAUTH ready")] + selection + [.line("M1 OK"),
+                .line("* 1 FETCH (UID \(uid) BODY[] {\(data.count)}"),.bytes(data),.line(")"),.line("M2 OK")]
+            if mark { packets += selection + [.line("M3 OK"),.line("M4 OK")] }
+            return Fixture(packets)
+        }
+        func row(_ n: Int, unread: Bool = false) -> Row {
+            var r = Row("5/\(n)",Letter(raw)); r.unread = unread; return r
+        }
+        let head = Data("Subject: Nuova dal server\r\n\r\n".utf8)
+        let list = Fixture([.line("* PREAUTH ready"),.line("M1 OK")] + selection + [.line("M2 OK"),
+            .line("* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(head.count)}"),.bytes(head),.line(")"),.line("M3 OK")])
+        let listGate = FixtureGate(list,trigger:" FETCH ")
+        var wires: [LiteralWire] = [listGate,reader(1)]
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        store.profiles = [p]; store.folder = .inbox(p.id); store.inbox = [row(1)]; store.selected = "5/1"
+        store.refresh()
+        try await listGate.waitUntilEntered()
+        store.read("5/1")
+        try await eventually { store.raw == raw }
+        try check(store.busy,"la lettura non spegne il caricamento della lista")
+        listGate.resume.signal()
+        try await eventually { !store.busy }
+        try check(store.inbox.map(\.messageKey) == ["5/2"] && store.error == nil,"lettura concorrente non scarta la lista aggiornata")
+
+        let deletion = Fixture([.line("* PREAUTH ready")] + selection + [.line("M1 OK"),.line("* CAPABILITY UIDPLUS"),.line("M2 OK"),.line("M3 OK"),.line("M4 OK")])
+        let deleteGate = FixtureGate(deletion,trigger:"UID EXPUNGE")
+        wires = [deleteGate,reader(2,data:other)]
+        let deleting = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        deleting.profiles = [p]; deleting.folder = .mailbox(p.id,"Trash")
+        deleting.mailboxes[p.id] = [IMAPFolder(name:"Trash",specialUse:.trash)]
+        deleting.inbox = [row(1),row(2)]; deleting.selected = "5/1"; deleting.total = 2
+        deleting.deleteRemote()
+        try await deleteGate.waitUntilEntered()
+        deleting.selected = "5/2"; deleting.read("5/2")
+        try await eventually { deleting.raw == other }
+        deleteGate.resume.signal()
+        try await eventually { !deleting.busy }
+        try check(deleting.inbox.map(\.messageKey) == ["5/2"] && deleting.selected == "5/2" && deleting.raw == other && deleting.error == nil,
+                  "eliminazione confermata applicata senza perdere la nuova selezione")
+
+        let changedGate = FixtureGate(Fixture(deletion.packets),trigger:"UID EXPUNGE")
+        let changedView = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(changedGate,user:"",password:"")
+        })
+        changedView.profiles = [p]; changedView.folder = .mailbox(p.id,"Trash")
+        changedView.mailboxes[p.id] = [IMAPFolder(name:"Trash",specialUse:.trash)]
+        changedView.inbox = [row(1)]; changedView.selected = "5/1"
+        changedView.deleteRemote(); try await changedGate.waitUntilEntered()
+        changedView.select(.globalSearch)
+        var deletedHit = row(1); deletedHit.origin = RemoteMailbox(account:p.id,name:"Trash")
+        var sameUID = row(1); sameUID.origin = RemoteMailbox(account:p.id,name:"INBOX")
+        changedView.inbox = [deletedHit,sameUID]; changedView.selected = sameUID.id; changedView.raw = other
+        changedGate.resume.signal()
+        try await eventually { !changedView.busy }
+        try check(changedView.inbox.map(\.id) == [sameUID.id] && changedView.selected == sameUID.id && changedView.raw == other,
+                  "ricevuta applicata anche nella nuova vista, con UID distinto per cartella")
+
+        let seenGate = FixtureGate(reader(1,mark:true),trigger:"UID STORE")
+        wires = [seenGate,reader(2,data:other)]
+        let opening = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        opening.profiles = [p]; opening.folder = .inbox(p.id)
+        opening.inbox = [row(1,unread:true),row(2)]; opening.selected = "5/1"
+        opening.read("5/1")
+        try await seenGate.waitUntilEntered()
+        try check(opening.raw == raw && !opening.busy && opening.markingRead && opening.inbox[0].unread == true,
+                  "corpo visibile prima della conferma Seen, senza fingere il successo")
+        opening.selected = "5/2"; opening.read("5/2")
+        try await eventually { opening.raw == other }
+        seenGate.resume.signal()
+        try await eventually { !opening.markingRead }
+        try check(opening.inbox[0].unread == false && opening.raw == other && opening.selected == "5/2" && opening.error == nil,
+                  "conferma Seen indipendente dalla nuova email selezionata")
+
+        let obsolete = FixtureGate(reader(1),trigger:"UID FETCH")
+        wires = [obsolete,reader(2,data:other)]
+        let changing = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        changing.profiles = [p]; changing.folder = .inbox(p.id)
+        changing.inbox = [row(1),row(2)]; changing.selected = "5/1"
+        changing.read("5/1")
+        try await obsolete.waitUntilEntered()
+        changing.selected = "5/2"; changing.read("5/2")
+        try await eventually { changing.raw == other && !changing.busy }
+        try check(changing.selected == "5/2" && changing.error == nil && obsolete.cancelled,
+                  "cambio selezione annulla la lettura obsoleta senza errori o anteprime tardive")
+        print("OK · lista, lettura e cancellazione indipendenti; corpo immediato, Seen in sottofondo e selezione rapida")
+    }
+
+    @MainActor static func checkIndependentSpam() async throws {
+        let suite = "mailgeek.background-spam." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var p = Profile.newIMAP; p.popHost = "imap.example.test"; p.popUser = "reader"
+        defaults.set(try JSONEncoder().encode([SpamRule(profile:p,sender:"bad@example.test",scope:.domain,blocked:true)]),forKey:"spamRules")
+        defaults.set(try JSONEncoder().encode([p]),forKey:"profiles")
+        let raw = Data("From: good@other.test\r\nSubject: disponibile\r\n\r\nCorpo".utf8)
+        func page() -> Fixture {
+            Fixture([.line("* PREAUTH ready"),.line("M1 OK"),.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK"),
+                .line("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM)] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M3 OK")])
+        }
+        let missing = Fixture([.line("* PREAUTH ready"),.line("M1 OK")])
+        var wires: [LiteralWire] = [page(),missing,page()]
+        var connections = 0
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            connections += 1
+            guard !wires.isEmpty else { throw MailError("Connessione antispam ripetuta") }
+            return try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        store.folder = .inbox(p.id); store.refresh()
+        try await eventually { !store.busy && store.filteringSpam.isEmpty }
+        try check(store.inbox.count == 1 && store.error == nil && store.spamIssues[p.id]?.contains("cartella Spam") == true,
+                  "errore antispam separato dalla posta consultabile")
+        store.refresh()
+        try await eventually { !store.busy && store.filteringSpam.isEmpty }
+        try check(connections == 3 && store.inbox.count == 1,"nessuna scansione antispam ripetuta entro un minuto")
+        wires = [Fixture([.line("* PREAUTH ready"),.line(#"* LIST (\Junk) "/" "Junk""#),.line("M1 OK"),
+            .line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK")])]
+        store.retrySpamFilters()
+        try await eventually { store.filteringSpam.isEmpty }
+        try check(store.spamIssues.isEmpty && store.error == nil && connections == 4,"riprova manuale indipendente dal limite temporale")
+
+        wires = [page()]
+        let archive = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            guard !wires.isEmpty else { throw MailError("Filtro avviato da Archivio") }
+            return try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        archive.folder = .mailbox(p.id,"Archivio"); archive.refresh()
+        try await eventually { !archive.busy }
+        try check(archive.inbox.count == 1 && archive.error == nil && archive.filteringSpam.isEmpty && archive.spamIssues.isEmpty,
+                  "Archivio non dipende dal filtro o dalla presenza di Spam")
+
+        let slow = FixtureGate(Fixture([.line("* PREAUTH ready"),.line(#"* LIST (\Junk) "/" "Junk""#),.line("M1 OK"),
+            .line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK"),.line("* SEARCH"),.line("M3 OK")]),trigger:"UID SEARCH")
+        let reader = Fixture([.line("* PREAUTH ready"),.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M1 OK"),
+            .line("* 1 FETCH (UID 1 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK")])
+        wires = [page(),slow,reader]
+        let responsive = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        responsive.folder = .inbox(p.id); responsive.refresh()
+        try await slow.waitUntilEntered()
+        try check(responsive.inbox.count == 1 && !responsive.busy,"lista disponibile con antispam ancora in corso")
+        responsive.selected = "5/1"; responsive.read("5/1")
+        try await eventually { responsive.raw == raw }
+        try check(!responsive.filteringSpam.isEmpty && responsive.error == nil,"lettura non attende la scansione antispam")
+        slow.resume.signal()
+        try await eventually { responsive.filteringSpam.isEmpty }
+        try check(responsive.spamIssues.isEmpty,"scansione lenta completata senza errori di caricamento")
+        try store.deleteProfile(p.id,removeSecrets:{ _ in })
+        try check(store.spamIssues.isEmpty && store.filteringSpam.isEmpty,"rimozione account elimina anche lo stato del filtro")
+        print("OK · antispam indipendente, errori separati, limite scansioni, riprova e lettura durante il filtro")
+    }
+
+    @MainActor static func checkCancellationAndDeadlines() async throws {
+        let suite = "mailgeek.cancellation." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let channel = FixtureGate(Fixture([.line("* PREAUTH ready"),.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M1 OK")]),trigger:"EXAMINE")
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(channel,user:"",password:"")
+        })
+        let task = Task { try await store.withIMAP(Profile.newIMAP) { try $0.list("INBOX",limit:50) } }
+        try await channel.waitUntilEntered()
+        task.cancel()
+        do { _ = try await task.value; throw MailError("Task annullato completato") }
+        catch { try check(error is CancellationError,"annullamento propagato al chiamante") }
+        try check(channel.cancelled && !channel.base.commands.contains(where:{ $0.contains(" FETCH ") }),"nessun FETCH dopo annullamento")
+
+        let operation = MailOperation(timeout:10), entered = DispatchSemaphore(value:0)
+        let wait = Task.detached { () -> Bool in
+            entered.signal()
+            do { try operation.wait(DispatchSemaphore(value:0)); return false }
+            catch { return error is CancellationError }
+        }
+        let started = await Task.detached { waitForFixture(entered) }.value
+        try check(started,"attesa di rete simulata iniziata")
+        let before = Date(); operation.cancel()
+        let stopped = await wait.value
+        try check(stopped && Date().timeIntervalSince(before) < 1,"annullamento sveglia l’attesa senza aspettare 25 secondi")
+        let late = DispatchSemaphore(value:0)
+        operation.onCancel { late.signal() }
+        try check(late.wait(timeout:.now()) == .success,"connessione registrata dopo annullamento chiusa immediatamente")
+
+        let deadline = MailOperation(timeout:0.08)
+        let expired = await Task.detached { () -> Bool in
+            do {
+                let progress = DispatchSemaphore(value:0)
+                for _ in 0..<100 {
+                    // Continuous progress must not reset the total operation deadline.
+                    progress.signal()
+                    try deadline.wait(progress,idleTimeout:1)
+                    try await Task.sleep(nanoseconds:10_000_000)
+                }
+                return false
+            } catch { return error.localizedDescription.contains("Tempo massimo") }
+        }.value
+        try check(expired,"scadenza totale anche con risposte continue")
+        print("OK · annullamento chiude il trasporto, interrompe i comandi e sveglia le attese; scadenza totale")
+    }
+    @MainActor static func checkLateSnapshots() async throws {
+        let suite = "mailgeek.late-snapshots." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var p = Profile.newIMAP; p.popHost = "imap.example.test"; p.popUser = "reader"
+        let raw = Data("From: sender@example.test\r\nSubject: primo\r\n\r\nPrimo".utf8)
+        let head = Data("Subject: nuovo\r\n\r\n".utf8)
+        let selected: [Packet] = [.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]")]
+        func page(_ both: Bool) -> Fixture {
+            var packets: [Packet] = [.line("* PREAUTH ready"),.line(#"* LIST (\Trash) "/" "Trash""#),.line("M1 OK")] + selected + [.line("M2 OK")]
+            if both {
+                packets += [.line("* 1 FETCH (UID 1 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(raw.count)}"),.bytes(raw),.line(")")]
+            }
+            packets += [.line("* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(head.count)}"),.bytes(head),.line(")"),.line("M3 OK")]
+            return Fixture(packets)
+        }
+        let oldList = FixtureGate(page(true),trigger:" FETCH ")
+        let reading = Fixture([.line("* PREAUTH ready")] + selected + [.line("M1 OK"),
+            .line("* 1 FETCH (UID 1 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK")
+        ] + selected + [.line("M3 OK"),.line("M4 OK")])
+        var wires: [LiteralWire] = [oldList,reading]
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        store.profiles = [p]; store.folder = .inbox(p.id)
+        var row = Row("5/1",Letter(raw)); row.unread = true
+        store.inbox = [row]; store.selected = row.id
+        store.refresh(); try await oldList.waitUntilEntered()
+        store.read(row.id)
+        try await eventually { store.raw == raw && !store.markingRead }
+        try check(store.selectedRow?.unread == false,"Seen confermato prima della vecchia lista")
+        oldList.resume.signal()
+        try await eventually { !store.busy }
+        try check(store.inbox.count == 2 && store.selectedRow?.unread == false && store.raw == raw && wires.isEmpty && store.error == nil,
+                  "vecchia lista non ripristina il pallino e non forza un secondo download")
+
+        let staleList = FixtureGate(page(true),trigger:" FETCH ")
+        let deletion = Fixture([.line("* PREAUTH ready")] + selected + [.line("M1 OK"),.line("* CAPABILITY UIDPLUS"),.line("M2 OK"),.line("M3 OK"),.line("M4 OK")])
+        wires = [staleList,deletion,page(false)]
+        let deleting = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
+            try IMAP(wires.removeFirst(),user:"",password:"")
+        })
+        deleting.profiles = [p]; deleting.folder = .mailbox(p.id,"Trash")
+        deleting.mailboxes[p.id] = [IMAPFolder(name:"Trash",specialUse:.trash)]
+        deleting.inbox = [row]; deleting.selected = row.id; deleting.total = 1
+        deleting.refresh(); try await staleList.waitUntilEntered()
+        deleting.deleteRemote()
+        try await eventually { deleting.inbox.isEmpty }
+        staleList.resume.signal()
+        try await eventually { !deleting.busy }
+        try check(deleting.inbox.map(\.messageKey) == ["5/2"] && deleting.error == nil && wires.isEmpty,
+                  "snapshot precedente alla cancellazione sostituito senza reintrodurre la mail eliminata")
+        print("OK · snapshot tardivi non ripristinano pallini o messaggi eliminati; stato letto unito senza riscaricare")
+    }
     @MainActor static func main() async throws {
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:directory) }
+        try await checkBodyCacheAndConnections()
+        try await checkPooledSentCopy()
+        try await checkIncrementalPages()
+        try await checkPagedSearch()
+        try await checkCollectionSearchPages()
+        try await checkParallelAccounts()
+        try await checkDebouncedDrafts()
+        try await checkProtocolCompatibility()
+        try await checkConversationBudget()
+        try await checkLateSnapshots()
+        try await checkOperationIsolation()
+        try await checkIndependentSpam()
+        try await checkCancellationAndDeadlines()
+        try await checkSelectionAfterDelete()
+        try await checkReadOnOpen()
+        try await checkSpam()
+        try checkIdentityMigration()
+        try await checkAccountFolders()
+        try await checkUnavailableArchive()
         try checkAddressListsAndNames()
         try checkAttachmentClassification()
         try await checkAccountIsolationAndForward()

@@ -53,7 +53,27 @@ func decodeHeader(_ s: String) -> String {
     return result as String
 }
 
+private final class LetterMemo {
+    private let lock = NSLock()
+    private var children: [Letter]?, bytes: Data?
+    func parts(_ make: () -> [Letter]) -> [Letter] {
+        lock.lock(); let old = children; lock.unlock()
+        if let old { return old }
+        let result = make()
+        lock.lock(); children = result; lock.unlock()
+        return result
+    }
+    func decoded(_ make: () -> Data) -> Data {
+        lock.lock(); let old = bytes; lock.unlock()
+        if let old { return old }
+        let result = make()
+        lock.lock(); bytes = result; lock.unlock()
+        return result
+    }
+}
+
 struct Letter {
+    private let memo = LetterMemo()
     let headers: [String: String]
     let payload: Data
     init(_ data: Data) {
@@ -139,13 +159,16 @@ struct Letter {
     }
     var mayContainFiles: Bool { containsAttachment() }
     private var decodedPayload: Data {
+        memo.decoded {
         switch (headers["content-transfer-encoding"] ?? "").lowercased() {
         case "base64": return Data(base64Encoded:payload,options:.ignoreUnknownCharacters) ?? payload
         case "quoted-printable": return quotedPrintable(payload)
         default: return payload
         }
+        }
     }
     private var parts: [Letter] {
+        memo.parts {
         let boundary = parameter("boundary")
         guard mediaType.hasPrefix("multipart/"), !boundary.isEmpty else { return [] }
         let marker = Data(("--"+boundary).utf8), close = marker + Data([45,45])
@@ -169,6 +192,7 @@ struct Letter {
         }
         if let start { result.append(Letter(payload.subdata(in:start..<payload.endIndex))) }
         return result
+        }
     }
     private func plain(_ depth: Int) -> String? {
         guard depth < 12, !isFile else { return nil }
@@ -215,7 +239,8 @@ struct Letter {
         let htmlText = htmlPart(0).flatMap { HTMLMail($0)?.text }
         return [plain(0), htmlText].compactMap { $0 }.joined(separator:"\n")
     }
-    var body: String { plain(0) ?? formattedBody?.text ?? "Questo messaggio non contiene testo leggibile." }
+    var plainBody: String? { plain(0) }
+    var body: String { plainBody ?? formattedBody?.text ?? "Questo messaggio non contiene testo leggibile." }
 }
 
 // Keep only complete, printable Message-IDs, including their angle brackets.
@@ -316,6 +341,9 @@ struct Profile: Codable, Identifiable, Hashable {
     var incomingCheckedAt: Date?
     var smtpCheckedAt: Date?
     var sentMailbox: String?
+    var junkMailbox: String?
+    var trashMailbox: String?
+    var archiveMailbox: String?
     var smtpConfigured: Bool?
     var hasStoredPasswords: Bool?
     var sessionPasswordsOnly: Bool?
@@ -353,9 +381,12 @@ struct Profile: Codable, Identifiable, Hashable {
         guard old.deletingLastPathComponent() == new.deletingLastPathComponent() else { return false }
         func recognizedSection(_ key: URL) -> Substring? {
             let parts = key.lastPathComponent.lowercased().split(separator: "#", maxSplits: 1)
-            guard parts.count == 2, ["mailgeek.ini", "popcorn.ini"].contains(parts[0]) else { return nil }
+            guard parts.count == 2, parts[0].hasSuffix(".ini") else { return nil }
             return parts[1]
         }
+        // Riconosce il passaggio da un file INI importato al nome corrente nello stesso percorso.
+        guard old.lastPathComponent.lowercased().hasPrefix("mailgeek.ini#") ||
+              new.lastPathComponent.lowercased().hasPrefix("mailgeek.ini#") else { return false }
         guard let section = recognizedSection(old) else { return false }
         return section == recognizedSection(new)
     }
@@ -409,10 +440,13 @@ struct Row: Identifiable, Hashable {
         return origin.account.uuidString + ":" + Data(origin.name.utf8).base64EncodedString() + ":" + messageKey
     }
     var subject: String, from: String, date: String
+    let senderHeader: String
     var hasAttachments: Bool
+    var attachmentStatusKnown = true
     var unread: Bool?
     var url: URL?
     init(_ id: String, _ mail: Letter, url: URL? = nil) {
+        senderHeader = mail["from"]
         messageKey = id; self.url = url; hasAttachments = mail.mayContainFiles
         subject = mail["subject"].isEmpty ? (url?.deletingPathExtension().lastPathComponent ?? "(Senza oggetto)") : mail["subject"]
         from = mail["from"].isEmpty ? mail["to"] : mail["from"]; date = mail["date"]; sentAt = MailDate.parse(date)
@@ -422,7 +456,7 @@ struct Row: Identifiable, Hashable {
 func visitArchiveFiles(_ root: URL, _ handle: (URL) throws -> Void) throws {
     let keys: [URLResourceKey] = [.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey]
     func visit(_ dir: URL) throws {
-        for file in try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:keys,options:[.skipsHiddenFiles,.skipsPackageDescendants]) {
+        for file in try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:keys,options:[.skipsHiddenFiles,.skipsPackageDescendants]).sorted(by:{ $0.path.localizedStandardCompare($1.path) == .orderedAscending }) {
             try Task.checkCancellation()
             let values = try file.resourceValues(forKeys:Set(keys))
             if values.isSymbolicLink == true { continue }
@@ -439,8 +473,19 @@ func visitArchiveFiles(_ root: URL, _ handle: (URL) throws -> Void) throws {
 func archiveRows(_ root: URL) throws -> [Row] {
     var rows = [Row]()
     try visitArchiveFiles(root) { file in
-        let data = try Data(contentsOf:file,options:.mappedIfSafe)
-        rows.append(Row(file.path,Letter(data),url:file))
+        let handle = try FileHandle(forReadingFrom:file)
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count < 1024 * 1024 {
+            try Task.checkCancellation()
+            guard let part = try handle.read(upToCount:4096), !part.isEmpty else { break }
+            data.append(part)
+            if data.range(of:Data([13,10,13,10])) != nil || data.range(of:Data([10,10])) != nil { break }
+        }
+        let mail = Letter(data)
+        var row = Row(file.path,mail,url:file)
+        row.attachmentStatusKnown = !mail.mediaType.hasPrefix("multipart/")
+        rows.append(row)
     }
     return rows.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
 }

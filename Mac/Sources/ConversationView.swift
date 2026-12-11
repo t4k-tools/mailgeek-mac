@@ -17,9 +17,15 @@ struct ConversationView: View {
     @ViewState private var loading = false
     @ViewState private var problem: String?
     @ViewState private var retry = 0
+    @ViewState private var requested = false
+    @ViewState private var truncated = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !requested && !MessageLinks(mail).all.isEmpty {
+                Button("Mostra conversazione") { requested = true }
+            }
+            if truncated { Text("Conversazione parziale: raggiunto il limite di ricerca.").font(.caption).foregroundStyle(.secondary) }
             if loading { Text("Ricerca della conversazione…").foregroundStyle(.secondary) }
             if let problem {
                 Text(problem).foregroundStyle(.secondary)
@@ -35,17 +41,14 @@ struct ConversationView: View {
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 10)
-        .task(id: [store.conversationRevision, retry]) {
-            guard !MessageLinks(mail).all.isEmpty else { return }
+        .task(id: [store.conversationRevision, retry, requested ? 1 : 0]) {
+            guard requested && !MessageLinks(mail).all.isEmpty else { return }
             loading = true
             problem = nil
-            let folders = store.conversationFolders(for: profile)
             do {
-                let matches = try await store.withIMAP(profile) { client in
-                    try client.related(to: mail, folders: folders, sourceFolder: folder, sourceID: rowID)
-                }
+                let result = try await store.conversation(profile,mail:mail,folder:folder,uid:rowID,force:retry > 0)
                 guard !Task.isCancelled else { return }
-                items = matches
+                items = result.items; truncated = result.truncated
             } catch {
                 guard !Task.isCancelled else { return }
                 problem = "Lettura della conversazione: " + error.localizedDescription
@@ -61,17 +64,16 @@ private struct ConversationMessage: View {
     let item: ConversationItem
     let reply: (Letter) -> Void
     @ViewState private var expanded = false
-    @ViewState private var formatted: HTMLMail?
-    @ViewState private var mail: Letter?
+    @ViewState private var content: ParsedMail?
     @ViewState private var problem: String?
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
-                if let mail {
-                    if let formatted { HTMLMailView(content:formatted) }
-                    else { Text(verbatim: mail.body).textSelection(.enabled) }
-                    Button("Rispondi a questo messaggio") { reply(mail) }
+                if let content {
+                    if let formatted = content.html { HTMLMailView(content:formatted) }
+                    else { Text(verbatim:content.text).textSelection(.enabled) }
+                    Button("Rispondi a questo messaggio") { reply(content.letter) }
                 } else if let problem { Text(problem) }
                 else { ProgressView().controlSize(.small) }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
@@ -81,14 +83,11 @@ private struct ConversationMessage: View {
                 Text(item.row.date + " · " + IMAPFolder(name: item.folder).title).font(.caption).foregroundStyle(.secondary)
             }
         }.task(id: expanded) {
-            guard expanded && mail == nil else { return }
+            guard expanded && content == nil else { return }
             problem = nil
             do {
-                let loaded = try await store.withIMAP(profile) { client in
-                    let letter = Letter(try client.read(item.row.id, folder: item.folder))
-                    return (letter,letter.formattedBody)
-                }
-                if !Task.isCancelled { mail = loaded.0; formatted = loaded.1 }
+                let loaded = try await store.conversationContent(profile,item:item)
+                if !Task.isCancelled { content = loaded }
             } catch {
                 if !Task.isCancelled { problem = error.localizedDescription }
             }

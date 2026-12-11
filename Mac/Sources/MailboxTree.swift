@@ -1,6 +1,43 @@
 import Foundation
 
-enum MailboxKind: String, CaseIterable {
+enum SpamScope: String, Codable { case sender, domain }
+
+struct SpamRule: Codable, Identifiable {
+    let id: UUID
+    let account: UUID
+    let host: String
+    let port: Int
+    let user: String
+    let scope: SpamScope
+    let value: String
+    let blocked: Bool
+    init(profile: Profile, sender: String, scope: SpamScope, blocked: Bool) {
+        id = UUID(); account = profile.id; host = profile.popHost.lowercased()
+        port = profile.popPort; user = profile.popUser
+        self.scope = scope; self.blocked = blocked
+        value = scope == .sender ? sender : String(sender.split(separator:"@").last ?? "")
+    }
+    func belongs(to p: Profile) -> Bool {
+        account == p.id && host == p.popHost.lowercased() && port == p.popPort && user == p.popUser
+    }
+    func matches(_ sender: String) -> Bool {
+        scope == .sender ? value == sender : value == sender.split(separator:"@").last.map(String.init)
+    }
+    static func sender(_ from: String) -> String? {
+        guard let addresses = try? mailboxList(from), addresses.count == 1 else { return nil }
+        return addresses[0].lowercased()
+    }
+    static func decision(_ from: String, profile: Profile, rules: [SpamRule]) -> Bool? {
+        guard let sender = sender(from) else { return nil }
+        let matches = rules.filter { $0.belongs(to:profile) && $0.matches(sender) }
+        return matches.last(where: { $0.scope == .sender })?.blocked ?? matches.last?.blocked
+    }
+    static func cleanSubject(_ subject: String) -> String {
+        subject.replacingOccurrences(of:#"^(?:\s*\*\*\*SPAM\*\*\*\s*)+"#,with:"",options:[.regularExpression,.caseInsensitive])
+    }
+}
+
+enum MailboxKind: String, CaseIterable, Codable {
     case inbox = "Posta in arrivo", important = "Importanti", sent = "Inviati", drafts = "Bozze"
     case starred = "Speciali", all = "Tutti i messaggi", archive = "Archivio", junk = "Spam", trash = "Cestino"
 
@@ -40,6 +77,22 @@ enum MailboxKind: String, CaseIterable {
         case "trash","deleted items","cestino": return .trash
         default: return nil
         }
+    }
+}
+
+// La copia locale delle cartelle vale soltanto per lo stesso server e utente IMAP.
+struct MailboxSnapshot: Codable {
+    let host: String
+    let port: Int
+    let user: String
+    let folders: [IMAPFolder]
+    init(_ profile: Profile, folders: [IMAPFolder]) {
+        host = profile.popHost.lowercased(); port = profile.popPort; user = profile.popUser
+        self.folders = folders
+    }
+    func matches(_ profile: Profile) -> Bool {
+        !profile.isDraft && profile.usesIMAP && host == profile.popHost.lowercased() &&
+            port == profile.popPort && user == profile.popUser
     }
 }
 

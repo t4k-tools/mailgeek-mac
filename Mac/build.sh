@@ -15,6 +15,6 @@ for arch in arm64 x86_64; do
         -import-objc-header Sources/SMTP.h Sources/*.swift "$work/smtp-$arch.o" -lcurl -o "$work/app-$arch"
 done
 xcrun lipo -create "$work/app-arm64" "$work/app-x86_64" -output "$bundle/Contents/MacOS/Geek"
-codesign --force --sign - --identifier local.gm.PopcornMac "$bundle"
+codesign --force --sign - --identifier local.gm.MailGeek "$bundle"
 ditto --norsrc --noextattr "$bundle" ../mailgeek.app
 codesign --verify --strict ../mailgeek.app

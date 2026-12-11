@@ -52,39 +52,79 @@ enum MailDate {
     }
 }
 
+struct LocalSearchPage {
+    var rows = [Row](), issues = [String]()
+    var more = false
+    var cursor: String?
+}
+private final class SearchDocument {
+    let text: String, attachments: Bool
+    init(_ mail: Letter) {
+        text = [mail["from"],mail["to"],mail["cc"],mail["subject"],mail.searchableBody].joined(separator:"\n")
+        attachments = mail.containsAttachment()
+    }
+}
+
 extension MailSearch {
-    static func localResults(_ query: Self, root: URL?, drafts: [Draft], profiles: [Profile]) throws -> (rows:[Row],issues:[String]) {
-        var rows = [Row](), issues = [String]()
+    private static let documents: NSCache<NSString,SearchDocument> = {
+        let cache = NSCache<NSString,SearchDocument>(); cache.totalCostLimit = 32 * 1024 * 1024; cache.countLimit = 2000; return cache
+    }()
+    static func localResults(_ query: Self, root: URL?, drafts: [Draft], profiles: [Profile], index: [Row]? = nil,
+                             limit: Int? = nil, after: String? = nil) throws -> LocalSearchPage {
+        var result = LocalSearchPage(), candidates = [Row]()
         let account = profiles.first { $0.id == query.account }
-        if let root = root?.standardizedFileURL.resolvingSymlinksInPath() {
-            do {
-                try visitArchiveFiles(root) { file in
-                    if query.account != nil {
-                        let group = file.resolvingSymlinksInPath().pathComponents.dropFirst(root.pathComponents.count).first
-                        let names = [account?.archiveGroup, account?.legacyName, account?.name].compactMap { $0 }
-                        guard let group, names.contains(where:{ $0.caseInsensitiveCompare(group) == .orderedSame }) else { return }
-                    }
-                    do {
-                        let mail = Letter(try Data(contentsOf:file))
-                        var row = Row(file.path,mail,url:file)
-                        if query.localMatch(mail,row:&row) { rows.append(row) }
-                    } catch { issues.append(file.lastPathComponent + " · " + error.localizedDescription) }
+        if let root {
+            do { candidates = try index ?? archiveRows(root) }
+            catch is CancellationError { throw CancellationError() }
+            catch { result.issues.append("Archivio locale · " + error.localizedDescription) }
+            if query.account != nil {
+                let names = [account?.archiveGroup, account?.legacyName, account?.name].compactMap { $0 }
+                candidates = candidates.filter { row in
+                    let group = row.url?.standardizedFileURL.pathComponents.dropFirst(root.standardizedFileURL.pathComponents.count).first
+                    return group.map { name in names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } } ?? false
                 }
-            } catch is CancellationError { throw CancellationError() }
-            catch { issues.append("Archivio locale · " + error.localizedDescription) }
-        }
-        for draft in drafts where query.account == nil || query.account == draft.senderID {
-            let from = profiles.first { $0.id == draft.senderID }?.address ?? ""
-            if query.matches(date:draft.modified,sender:from,hasAttachments:!draft.attachments.isEmpty,content:{
-                [from,draft.to,draft.subject,draft.outgoingBody].joined(separator:"\n")
-            }) {
-                var row = Row(draft.id.uuidString,Letter(Data()))
-                row.draftID = draft.id; row.subject = draft.subject.isEmpty ? "(Senza oggetto)" : draft.subject
-                row.from = from; row.sentAt = draft.modified; row.date = draft.modified.formatted()
-                row.hasAttachments = !draft.attachments.isEmpty
-                rows.append(row)
             }
         }
-        return (rows,issues)
+        let draftIndex = Dictionary(uniqueKeysWithValues:drafts.map { ($0.id,$0) })
+        for draft in drafts where query.account == nil || query.account == draft.senderID {
+            var row = Row(draft.id.uuidString,Letter(Data()))
+            row.draftID = draft.id; row.subject = draft.subject.isEmpty ? "(Senza oggetto)" : draft.subject
+            row.from = profiles.first { $0.id == draft.senderID }?.address ?? ""
+            row.sentAt = draft.modified; row.date = draft.modified.formatted(); row.hasAttachments = !draft.attachments.isEmpty
+            candidates.append(row)
+        }
+        candidates.sort { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        var metadata = query; metadata.text = ""; metadata.attachmentsOnly = false
+        for var row in candidates {
+            try Task.checkCancellation()
+            if let after, row.id.localizedStandardCompare(after) != .orderedDescending { continue }
+            if let limit, result.rows.count >= limit { result.more = true; break }
+            result.cursor = row.id
+            guard metadata.matches(date:row.sentAt,sender:row.draftID == nil ? row.senderHeader : row.from,hasAttachments:row.hasAttachments,content:{ "" }) else { continue }
+            if let id = row.draftID, let draft = draftIndex[id] {
+                if query.matches(date:row.sentAt,sender:row.from,hasAttachments:row.hasAttachments,content:{
+                    [row.from,draft.to,draft.subject,draft.outgoingBody].joined(separator:"\n")
+                }) { result.rows.append(row) }
+            } else if let file = row.url {
+                do {
+                    if query.text.isEmpty && (!query.attachmentsOnly || row.attachmentStatusKnown) {
+                        if !query.attachmentsOnly || row.hasAttachments { result.rows.append(row) }
+                        continue
+                    }
+                    let info = try file.resourceValues(forKeys:[.contentModificationDateKey,.fileSizeKey])
+                    let cacheKey = (file.path + "#" + String(info.contentModificationDate?.timeIntervalSince1970 ?? 0) + "#" + String(info.fileSize ?? 0)) as NSString
+                    let document: SearchDocument
+                    if let saved = documents.object(forKey:cacheKey) { document = saved }
+                    else {
+                        document = SearchDocument(Letter(try Data(contentsOf:file)))
+                        documents.setObject(document,forKey:cacheKey,cost:document.text.utf8.count)
+                    }
+                    row.hasAttachments = document.attachments; row.attachmentStatusKnown = true
+                    if query.matches(date:row.sentAt,sender:row.from,hasAttachments:row.hasAttachments,content:{ document.text }) { result.rows.append(row) }
+                } catch is CancellationError { throw CancellationError() }
+                catch { result.issues.append(file.lastPathComponent + " · " + error.localizedDescription) }
+            }
+        }
+        return result
     }
 }
