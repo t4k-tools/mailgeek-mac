@@ -190,7 +190,12 @@ private struct CollectedPage {
         if let d = defaults.data(forKey: "profiles") {
             do {
                 let saved = try JSONDecoder().decode([Profile].self,from:d)
-                profiles = saved.map(\.normalizedInput)
+                // A ogni avvio i profili si dispongono in ordine alfabetico (senza distinguere maiuscole);
+                // a parità di nome resta l'ordine salvato.
+                profiles = saved.map(\.normalizedInput).enumerated().sorted {
+                    let r = $0.element.displayName.localizedStandardCompare($1.element.displayName)
+                    return r == .orderedSame ? $0.offset < $1.offset : r == .orderedAscending
+                }.map(\.element)
                 if saved != profiles { defaults.set(try JSONEncoder().encode(profiles),forKey:"profiles") }
             }
             catch { self.error = "Impossibile leggere i profili salvati." }

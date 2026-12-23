@@ -83,6 +83,20 @@ final class FixtureGate: LiteralWire {
         try check(savedWidths == [275,235], "larghezza stabile dopo trascinamento, rilascio e clic")
         print("OK · dimensioni colonne e trascinamento dei divisori")
     }
+    @MainActor static func checkProfileOrder() throws {
+        let suite = "geek.order.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        func profile(_ name: String) -> Profile { var p = Profile(); p.name = name; return p }
+        let unsorted = ["T4K - info","ACIIEF - Info","1nota.eu - info","aciief - aciief","ISM - Istituto","ACIIEF - Uff St"].map(profile)
+        defaults.set(try JSONEncoder().encode(unsorted), forKey:"profiles")
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory)
+        let expected = ["1nota.eu - info","aciief - aciief","ACIIEF - Info","ACIIEF - Uff St","ISM - Istituto","T4K - info"]
+        try check(store.profiles.map(\.name) == expected, "profili in ordine alfabetico alla riapertura")
+        let saved = try JSONDecoder().decode([Profile].self,from:defaults.data(forKey:"profiles")!)
+        try check(saved.map(\.name) == expected, "ordine alfabetico conservato nei profili salvati")
+        print("OK · profili in ordine alfabetico a ogni riavvio")
+    }
     @MainActor static func checkSidebar() throws {
         let suite = "geek.sidebar.test." + UUID().uuidString
         let defaults = UserDefaults(suiteName:suite)!
@@ -1798,6 +1812,7 @@ final class FixtureGate: LiteralWire {
         try await checkUploadLink()
         try await checkAccountIsolationAndForward()
         try checkFirstLaunchAccounts()
+        try checkProfileOrder()
         try checkArchiveTrash()
         try checkPartialDraftLoad()
         try await checkDraftDelivery()
