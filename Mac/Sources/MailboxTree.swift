@@ -24,9 +24,15 @@ struct SpamRule: Codable, Identifiable {
         scope == .sender ? value == sender : value == sender.split(separator:"@").last.map(String.init)
     }
     static func sender(_ from: String) -> String? {
-        guard let addresses = try? mailboxList(from), addresses.count == 1 else { return nil }
-        return addresses[0].lowercased()
+        if let addresses = try? mailboxList(from) { return addresses.count == 1 ? addresses[0].lowercased() : nil }
+        // Intestazione già decodificata: il nome può contenere virgole non quotate.
+        // Vale soltanto un unico indirizzo tra parentesi angolari.
+        let source = from as NSString
+        let found = angleAddress.matches(in:from,range:NSRange(location:0,length:source.length))
+        guard found.count == 1, let address = try? mailbox(source.substring(with:found[0].range(at:1))) else { return nil }
+        return address.lowercased()
     }
+    private static let angleAddress = try! NSRegularExpression(pattern:#"<([^<>\s]+@[^<>\s]+)>"#)
     static func decision(_ from: String, profile: Profile, rules: [SpamRule]) -> Bool? {
         guard let sender = sender(from) else { return nil }
         let matches = rules.filter { $0.belongs(to:profile) && $0.matches(sender) }
@@ -77,6 +83,27 @@ enum MailboxKind: String, CaseIterable, Codable {
         case "trash","deleted items","cestino": return .trash
         default: return nil
         }
+    }
+}
+
+extension IMAPFolder {
+    // Ordine della ricerca globale: prima le cartelle dove la posta si trova più spesso,
+    // Spam e Cestino per ultimi. A parità di rango resta l'ordine ricevuto.
+    static func searchOrder(_ folders: [IMAPFolder]) -> [IMAPFolder] {
+        func rank(_ box: IMAPFolder) -> Int {
+            guard let kind = box.kind else { return 3 }
+            switch kind {
+            case .inbox: return 0
+            case .sent: return 1
+            case .archive: return 2
+            case .important, .starred: return 3
+            case .all: return 4
+            case .drafts: return 5
+            case .junk: return 6
+            case .trash: return 7
+            }
+        }
+        return folders.enumerated().sorted { (rank($0.element),$0.offset) < (rank($1.element),$1.offset) }.map(\.element)
     }
 }
 

@@ -46,8 +46,26 @@ enum MailDate {
         let date = DateFormatter(); date.locale = Locale(identifier:"en_US_POSIX"); date.dateFormat = format
         return date
     }
+    // Fusi orari con nome delle vecchie intestazioni (RFC 5322, forme obsolete) e i più comuni in Italia.
+    private static let zones = ["UT":"+0000","GMT":"+0000","UTC":"+0000","Z":"+0000","EST":"-0500","EDT":"-0400",
+        "CST":"-0600","CDT":"-0500","MST":"-0700","MDT":"-0600","PST":"-0800","PDT":"-0700",
+        "CET":"+0100","CEST":"+0200","MET":"+0100","MEST":"+0200","BST":"+0100"]
     static func parse(_ header: String) -> Date? {
-        let stamp = header.components(separatedBy:" (")[0]
+        var stamp = header.components(separatedBy:" (")[0]
+            .replacingOccurrences(of:#"\s+"#,with:" ",options:.regularExpression).trimmingCharacters(in:.whitespaces)
+        // Anno a due cifre: da 00 a 49 vale 2000, da 50 a 99 vale 1900. Senza questa
+        // correzione «04» verrebbe letto come anno 4 d.C.
+        if let year = stamp.range(of:#"(?<=[A-Za-z]{3} )[0-9]{2}(?= [0-9]{1,2}:)"#,options:.regularExpression), let value = Int(stamp[year]) {
+            stamp.replaceSubrange(year,with:String((value < 50 ? 2000 : 1900) + value))
+        }
+        if let space = stamp.lastIndex(of:" ") {
+            let tail = String(stamp[stamp.index(after:space)...])
+            if tail.range(of:#"^[+-][0-9]{4}$"#,options:.regularExpression) == nil {
+                // Fuso con nome, sconosciuto o assente: senza indicazione vale UTC.
+                let named = tail.range(of:#"^[A-Za-z]+$"#,options:.regularExpression) != nil
+                stamp = (named ? String(stamp[..<space]) : stamp) + " " + (zones[tail.uppercased()] ?? "+0000")
+            }
+        }
         return readers.lazy.compactMap { $0.date(from:stamp) }.first
     }
 }
@@ -103,7 +121,7 @@ extension MailSearch {
             guard metadata.matches(date:row.sentAt,sender:row.draftID == nil ? row.senderHeader : row.from,hasAttachments:row.hasAttachments,content:{ "" }) else { continue }
             if let id = row.draftID, let draft = draftIndex[id] {
                 if query.matches(date:row.sentAt,sender:row.from,hasAttachments:row.hasAttachments,content:{
-                    [row.from,draft.to,draft.subject,draft.outgoingBody].joined(separator:"\n")
+                    [row.from,draft.to,draft.cc ?? "",draft.bcc ?? "",draft.subject,draft.outgoingBody].joined(separator:"\n")
                 }) { result.rows.append(row) }
             } else if let file = row.url {
                 do {

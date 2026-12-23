@@ -40,22 +40,39 @@ func quotedPrintable(_ data: Data) -> Data {
     return output
 }
 
+private let encodedWord = try! NSRegularExpression(pattern: #"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?="#)
+private let cidReference = try! NSRegularExpression(pattern: #"cid:([^"'\s<>)]+)"#, options: [.caseInsensitive])
+
 func decodeHeader(_ s: String) -> String {
     let joined = s.replacingOccurrences(of: #"(?<=\?=)\s+(?==\?)"#, with: "", options: .regularExpression)
-    let pattern = #"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?="#
-    let re = try! NSRegularExpression(pattern: pattern)
     let original = joined as NSString, result = NSMutableString(string: joined)
-    for m in re.matches(in: joined, range: NSRange(location: 0, length: original.length)).reversed() {
+    // Le parole codificate adiacenti con lo stesso charset si uniscono a livello di byte:
+    // alcuni client spezzano un carattere multibyte tra due parole.
+    var runs = [(range: NSRange, charset: String, bytes: Data)]()
+    for m in encodedWord.matches(in: joined, range: NSRange(location: 0, length: original.length)) {
         let payload = original.substring(with: m.range(at: 3))
-        let bytes = original.substring(with: m.range(at: 2)).lowercased() == "b" ? Data(base64Encoded: payload) : quotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8))
-        if let bytes { result.replaceCharacters(in: m.range, with: legacyText(bytes, charset: original.substring(with: m.range(at: 1)))) }
+        let binary = original.substring(with: m.range(at: 2)).lowercased() == "b"
+        guard let bytes = binary ? Data(base64Encoded: payload) : quotedPrintable(Data(payload.replacingOccurrences(of: "_", with: " ").utf8)) else { continue }
+        let charset = original.substring(with: m.range(at: 1)).lowercased()
+        if let last = runs.last, last.charset == charset, NSMaxRange(last.range) == m.range.location {
+            runs[runs.count - 1].range.length += m.range.length
+            runs[runs.count - 1].bytes.append(bytes)
+        } else { runs.append((m.range, charset, bytes)) }
     }
+    for run in runs.reversed() { result.replaceCharacters(in: run.range, with: legacyText(run.bytes, charset: run.charset)) }
     return result as String
 }
 
 private final class LetterMemo {
     private let lock = NSLock()
-    private var children: [Letter]?, bytes: Data?
+    private var children: [Letter]?, bytes: Data?, linked: Set<String>?
+    func references(_ make: () -> Set<String>) -> Set<String> {
+        lock.lock(); let old = linked; lock.unlock()
+        if let old { return old }
+        let result = make()
+        lock.lock(); linked = result; lock.unlock()
+        return result
+    }
     func parts(_ make: () -> [Letter]) -> [Letter] {
         lock.lock(); let old = children; lock.unlock()
         if let old { return old }
@@ -150,9 +167,36 @@ struct Letter {
             .trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
     }
     // Una risorsa grafica del corpo HTML non è un allegato da spedire con un inoltro di testo.
-    private var isInlineImage: Bool {
-        mediaType.hasPrefix("image/") && disposition != "attachment" &&
-            (disposition == "inline" || headers["content-id"] != nil)
+    // Fuori da multipart/related lo è soltanto se l'HTML la richiama con cid: altrimenti una
+    // foto «inline» con nome file (Apple Mail, iPhone) resterebbe invisibile e non salvabile.
+    private func isEmbeddedImage(root: Letter, related: Bool) -> Bool {
+        guard mediaType.hasPrefix("image/"), disposition != "attachment" else { return false }
+        let id = headers["content-id"]?.trimmingCharacters(in:CharacterSet(charactersIn:"<> \t"))
+        if related { return disposition == "inline" || id != nil }
+        guard let id, !id.isEmpty else { return false }
+        return root.referencedImages.contains(id)
+    }
+    // Identificativi richiamati con cid: dalle parti HTML del messaggio.
+    private var referencedImages: Set<String> {
+        memo.references {
+            var found = Set<String>()
+            collectReferences(0,into:&found)
+            return found
+        }
+    }
+    private func collectReferences(_ depth: Int, into found: inout Set<String>) {
+        guard depth < 12 else { return }
+        if mediaType == "text/html" {
+            guard !isFile else { return }
+            let source = legacyText(decodedPayload,charset:parameter("charset")) as NSString
+            for m in cidReference.matches(in:source as String,range:NSRange(location:0,length:source.length)) {
+                let key = source.substring(with:m.range(at:1))
+                found.insert(key)
+                if let plain = key.removingPercentEncoding { found.insert(plain) }
+            }
+        } else {
+            for part in parts { part.collectReferences(depth + 1,into:&found) }
+        }
     }
     private var isFile: Bool {
         (headers["content-disposition"] ?? "").lowercased().hasPrefix("attachment") || fileName != nil
@@ -194,32 +238,57 @@ struct Letter {
         return result
         }
     }
-    private func plain(_ depth: Int) -> String? {
-        guard depth < 12, !isFile else { return nil }
-        if mediaType.hasPrefix("multipart/") {
-            let bodies = parts.compactMap { $0.plain(depth+1) }
-            return mediaType == "multipart/alternative" ? bodies.first : (bodies.isEmpty ? nil : bodies.joined(separator:"\n"))
-        }
-        guard mediaType == "text/plain" else { return nil }
-        return legacyText(decodedPayload,charset:parameter("charset")).replacingOccurrences(of:"\r\n",with:"\n")
+    private func isAttachment(root: Letter, related: Bool) -> Bool {
+        !isEmbeddedImage(root:root,related:related) &&
+            (isFile || (!mediaType.hasPrefix("multipart/") && !mediaType.hasPrefix("text/")))
     }
-    private var isAttachment: Bool {
-        !isInlineImage && (isFile || (!mediaType.hasPrefix("multipart/") && !mediaType.hasPrefix("text/")))
+    func containsAttachment() -> Bool { containsAttachment(0,root:self,related:false) }
+    private func containsAttachment(_ depth: Int, root: Letter, related: Bool) -> Bool {
+        guard depth < 12 else { return false }
+        if isAttachment(root:root,related:related) { return true }
+        let inside = mediaType == "multipart/related"
+        return parts.contains { $0.containsAttachment(depth + 1,root:root,related:inside) }
     }
-    func containsAttachment(depth: Int = 0) -> Bool {
-        depth < 12 && (isAttachment || parts.contains { $0.containsAttachment(depth:depth+1) })
-    }
-    func attachments(depth: Int = 0) -> [MailFile] {
+    func attachments() -> [MailFile] { attachments(0,root:self,related:false) }
+    private func attachments(_ depth: Int, root: Letter, related: Bool) -> [MailFile] {
         guard depth < 12 else { return [] }
-        if isAttachment {
+        if isAttachment(root:root,related:related) {
             return [MailFile(name:MailFile.safeName(fileName ?? "Allegato"),type:mediaType,bytes:decodedPayload)]
         }
-        return parts.flatMap { $0.attachments(depth:depth+1) }
+        let inside = mediaType == "multipart/related"
+        return parts.flatMap { $0.attachments(depth + 1,root:root,related:inside) }
     }
-    private func htmlPart(_ depth: Int) -> String? {
-        guard depth < 12, !isFile else { return nil }
-        if mediaType == "text/html" { return legacyText(decodedPayload,charset:parameter("charset")) }
-        return parts.lazy.compactMap { $0.htmlPart(depth + 1) }.first
+    private enum BodySection {
+        case plain(String)
+        case html(String, related: Letter?)
+        var isHTML: Bool { if case .html = self { return true }; return false }
+    }
+    private func bodySections(_ depth: Int, preferHTML: Bool, related: Letter? = nil) -> [BodySection] {
+        guard depth < 12, !isFile else { return [] }
+        switch mediaType {
+        case "text/plain":
+            let value = legacyText(decodedPayload,charset:parameter("charset"))
+            return [.plain(value.replacingOccurrences(of:"\r\n",with:"\n"))]
+        case "text/html":
+            return [.html(legacyText(decodedPayload,charset:parameter("charset")),related:related)]
+        case "multipart/alternative":
+            var fallback = [BodySection]()
+            for part in parts.reversed() {
+                let sections = part.bodySections(depth+1,preferHTML:preferHTML,related:related)
+                guard !sections.isEmpty else { continue }
+                if sections.contains(where:\.isHTML) == preferHTML { return sections }
+                if fallback.isEmpty { fallback = sections }
+            }
+            return fallback
+        case "multipart/related":
+            let start = parameter("start").trimmingCharacters(in:CharacterSet(charactersIn:"<>"))
+            let root = parts.first { part in
+                !start.isEmpty && part.headers["content-id"]?.trimmingCharacters(in:CharacterSet(charactersIn:"<>")) == start
+            } ?? parts.first
+            return root?.bodySections(depth+1,preferHTML:preferHTML,related:self) ?? []
+        default:
+            return parts.flatMap { $0.bodySections(depth+1,preferHTML:preferHTML,related:related) }
+        }
     }
     private func inlineImages(_ depth: Int, into images: inout [String:String]) {
         guard depth < 12 else { return }
@@ -230,16 +299,42 @@ struct Letter {
         }
     }
     var formattedBody: HTMLMail? {
-        guard let source = htmlPart(0) else { return nil }
-        var images = [String:String]()
-        if source.localizedCaseInsensitiveContains("cid:") { inlineImages(0, into:&images) }
-        return HTMLMail(source,inline:images)
+        let sections = bodySections(0,preferHTML:true)
+        guard sections.contains(where:\.isHTML) else { return nil }
+        // Sanitize each HTML document independently before joining independent parts.
+        var messageImages: [String:String]?
+        return HTMLMail(sections:sections.compactMap { section in
+            switch section {
+            case .plain(let text): return HTMLMail(plainText:text)
+            case .html(let source, let related):
+                var images = [String:String]()
+                if source.localizedCaseInsensitiveContains("cid:") {
+                    if let related { related.inlineImages(0,into:&images) }
+                    else if let messageImages { images = messageImages }
+                    else { inlineImages(0,into:&images); messageImages = images }
+                }
+                return HTMLMail(source,inline:images)
+            }
+        })
+    }
+    private func bodyText(_ sections: [BodySection]) -> String? {
+        let texts = sections.compactMap { section -> String? in
+            switch section {
+            case .plain(let text): return text
+            case .html(let source, _): return HTMLMail(source)?.text
+            }
+        }
+        return texts.isEmpty ? nil : texts.joined(separator:"\n")
     }
     var searchableBody: String {
-        let htmlText = htmlPart(0).flatMap { HTMLMail($0)?.text }
-        return [plain(0), htmlText].compactMap { $0 }.joined(separator:"\n")
+        let plain = bodyText(bodySections(0,preferHTML:false))
+        let rich = bodyText(bodySections(0,preferHTML:true))
+        return [plain,rich == plain ? nil : rich].compactMap { $0 }.joined(separator:"\n")
     }
-    var plainBody: String? { plain(0) }
+    var plainBody: String? {
+        let sections = bodySections(0,preferHTML:false)
+        return sections.contains(where:{ !$0.isHTML }) ? bodyText(sections) : nil
+    }
     var body: String { plainBody ?? formattedBody?.text ?? "Questo messaggio non contiene testo leggibile." }
 }
 
@@ -305,9 +400,26 @@ struct Draft: Identifiable, Codable, Equatable {
     var copyFolder: String?
     var copyAccount: SentCopyAccount?
     var modified = Date()
-    var hasContent: Bool { !to.isEmpty || !subject.isEmpty || !body.isEmpty || !quote.isEmpty || !attachments.isEmpty }
+    var hasContent: Bool {
+        !to.isEmpty || !subject.isEmpty || !body.isEmpty || !quote.isEmpty || !attachments.isEmpty ||
+            cc?.isEmpty == false || bcc?.isEmpty == false
+    }
     var to = "", subject = "", body = "", quote = "", signature = ""
+    // Facoltativi: le bozze salvate dalle versioni precedenti non hanno questi campi.
+    var cc: String?
+    var bcc: String?
     var signatureBelowQuote = false
+
+    var likelyMissingAttachment: Bool {
+        guard attachments.isEmpty, !submitted, !transmitting else { return false }
+        let mention = #"\b(?:in allegat[oi]|allego|alleghiamo|si allega(?:no)?|(?:file|document[oi]) allegat[oi]|please find attached|(?:i(?:'ve| have) |we(?:'ve| have) )attached|see (?:the )?attached)\b"#
+        let negative = #"\b(?:non (?:ti |vi |le )?(?:allego|alleghiamo|si allega(?:no)?)|(?:non è|non sono) in allegat[oi])\b"#
+        return ([subject] + body.components(separatedBy: .newlines)).contains { line in
+            guard !line.trimmingCharacters(in: .whitespaces).hasPrefix(">") else { return false }
+            let authored = line.replacingOccurrences(of: negative, with: "", options: [.regularExpression, .caseInsensitive])
+            return authored.range(of: mention, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
 
     mutating func useSignature(of profile: Profile?, from library: [MailSignature]) {
         signature = library.first { $0.id == profile?.signatureID }?.text ?? ""
@@ -335,12 +447,23 @@ struct SentCopyAccount: Codable, Equatable {
 struct Profile: Codable, Identifiable, Hashable {
     var id = UUID()
     var name = "", address = "", popHost = "", popUser = "", smtpHost = "", smtpUser = ""
+    // Nome mostrato ai destinatari nel campo Da. Senza nome parte il solo indirizzo.
+    var senderName: String?
     var signatureID: UUID?
     var signatureBelowQuote: Bool?
     var draft: Bool?
     var incomingCheckedAt: Date?
     var smtpCheckedAt: Date?
     var sentMailbox: String?
+    // true: nessuna copia degli inviati, la conserva il provider. Senza scelta vale il rilevamento automatico.
+    var providerKeepsSent: Bool?
+    // Gmail e Outlook salvano da soli la posta spedita via SMTP: una seconda copia sarebbe un doppione.
+    var providerSavesSentMail: Bool {
+        let hosts = [smtpHost.lowercased(), popHost.lowercased()]
+        return ["gmail.com","googlemail.com","office365.com","outlook.com"].contains { domain in
+            hosts.contains { $0 == domain || $0.hasSuffix("." + domain) }
+        }
+    }
     var junkMailbox: String?
     var trashMailbox: String?
     var archiveMailbox: String?
@@ -351,6 +474,18 @@ struct Profile: Codable, Identifiable, Hashable {
     var legacyName: String?
     var archiveGroup: String?
     var isDraft: Bool { draft == true }
+    var normalizedInput: Self {
+        var profile = self
+        let lines = name.components(separatedBy:.newlines)
+            .map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }
+        if let first = lines.first, lines.dropFirst().allSatisfy({ $0 == first }) { profile.name = first }
+        else { profile.name = lines.joined(separator:" ") }
+        let shown = (senderName ?? "").components(separatedBy:.newlines).joined(separator:" ").trimmingCharacters(in:.whitespaces)
+        profile.senderName = shown.isEmpty ? nil : String(shown.prefix(120))
+        profile.popHost = popHost.trimmingCharacters(in:.whitespacesAndNewlines)
+        profile.smtpHost = smtpHost.trimmingCharacters(in:.whitespacesAndNewlines)
+        return profile
+    }
     var displayName: String {
         if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
         return address.isEmpty ? "Profilo senza nome" : address
@@ -399,7 +534,7 @@ struct Profile: Codable, Identifiable, Hashable {
                 record = s.range(of: #"^\[profile[0-9]+\]$"#, options: [.regularExpression,.caseInsensitive]) == nil ? nil : ["section":s.lowercased()]
             } else if let i = s.firstIndex(of: "="), record != nil {
                 let key = s[..<i].lowercased()
-                if ["profilename","address","popserver","username","smtpserver","smtpusername","usesmtpauth","popport","smtpport","usetagfile","tagfile","tagabovebelow","autosavedraftpath"].contains(key) {
+                if ["profilename","address","popserver","username","smtpserver","smtpusername","usesmtpauth","popport","smtpport","fullname","usetagfile","tagfile","tagabovebelow","autosavedraftpath"].contains(key) {
                     record?[key] = String(s[s.index(after: i)...]).trimmingCharacters(in: .whitespaces)
                 }
             }
@@ -411,6 +546,7 @@ struct Profile: Codable, Identifiable, Hashable {
             p.popHost = r["popserver"] ?? ""; p.popUser = r["username"] ?? ""
             p.smtpHost = r["smtpserver"] ?? ""; p.smtpUser = r["smtpusername"] ?? ""
             p.legacyName = p.name
+            if let full = r["fullname"], !full.isEmpty { p.senderName = full }
             if let source, let section = r["section"] {
                 p.legacyID = source.standardizedFileURL.resolvingSymlinksInPath().path + "#" + section
             }
@@ -419,6 +555,8 @@ struct Profile: Codable, Identifiable, Hashable {
             p.smtpAuth = !["0","FALSE","NO"].contains(r["usesmtpauth"]?.uppercased() ?? "")
             if let port = Int(r["popport"] ?? ""), port != 110 { p.popPort = port }
             if let port = Int(r["smtpport"] ?? "") { p.smtpPort = port == 25 ? 587 : port; p.smtpStartTLS = p.smtpPort == 587 }
+            // Senza porta il vecchio programma usava la 25: si propone la stessa conversione.
+            else { p.smtpPort = 587; p.smtpStartTLS = true }
             if ["TRUE","1"].contains(r["usetagfile"]?.uppercased() ?? ""), let file = r["tagfile"],
                let id = signatureID(file) {
                 p.signatureID = id

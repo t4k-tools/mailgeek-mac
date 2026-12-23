@@ -13,11 +13,15 @@ struct ConversationResult {
 
 struct ParsedMail {
     let data: Data, letter: Letter, text: String, files: [MailFile], html: HTMLMail?
+    let linkedText: AttributedString?
+    let spamSender: String?
     init(_ data: Data) {
         self.data = data
         let letter = Letter(data), html = letter.formattedBody
         self.letter = letter; self.html = html
+        spamSender = SpamRule.sender(letter["from"])
         text = letter.plainBody ?? html?.text ?? "Questo messaggio non contiene testo leggibile."
+        linkedText = HTMLMail.linkedText(html?.text ?? text)
         files = letter.attachments()
     }
     var cost: Int { data.count * 3 + text.utf8.count + files.reduce(0) { $0 + $1.bytes.count } }

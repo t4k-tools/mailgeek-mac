@@ -41,8 +41,38 @@ private struct RemoteMessageKey: Hashable {
     }
 }
 
+enum MessageBatchAction {
+    case mark(seen: Bool), archive, move(String), trash
+}
+
+struct MessageBatch {
+    fileprivate enum RemoteAction {
+        case mark(seen: Bool), move(String), delete
+    }
+    fileprivate enum Operation {
+        case archiveTrash(root: URL, file: URL)
+        case remote(RemoteMessageKey, RemoteAction)
+    }
+    fileprivate struct Item {
+        let id: String, subject: String
+        let operation: Operation
+    }
+    fileprivate let view: UUID
+    fileprivate let items: [Item]
+    let title: String
+    let permanentCount: Int
+    let localTrashCount: Int
+    var count: Int { items.count }
+    var requiresConfirmation: Bool { permanentCount > 0 || localTrashCount > 0 }
+}
+
+private struct FolderSearchProgress {
+    let mailbox: IMAPFolder
+    var cursor: String?
+    var issue: String?
+}
 private struct AccountSearchProgress {
-    var folders = [IMAPFolder](), index = 0
+    var pendingFolders: [FolderSearchProgress]?
     var cursor: String?
 }
 private struct CollectedPage {
@@ -60,18 +90,19 @@ private struct CollectedPage {
     private var draftSaves = [UUID:Task<Void,Never>]()
     private var pendingDraftSaves = [UUID:(draft:Draft,revision:Int)]()
     let shelf: DraftShelf
-    @Published private(set) var drafts = [Draft]()
+    @Published private(set) var drafts = [Draft]() { didSet { if folder == .drafts { visibleCache = nil } } }
     @Published private(set) var unreadableDraftCount = 0
     @Published private(set) var senderIssues = [String]()
     @Published private(set) var signatures = [MailSignature]()
     @Published var profiles: [Profile] = []
     @Published var root: URL? { didSet { rebuildArchiveIndex() } }
     @Published private(set) var archiveProblem: String?
-    @Published var folder = Folder.archive(nil)
+    @Published var folder = Folder.archive(nil) { didSet { if folder != oldValue { visibleCache = nil } } }
     @Published var archived = [Row]() { didSet { rebuildArchiveIndex() } }
     private(set) var archivePaths = [String](), groups = [String]()
     private var localRowCache = [Folder:[Row]]()
-    @Published var inbox = [Row]()
+    private var visibleCache: [Row]?
+    @Published var inbox = [Row]() { didSet { if !folder.isLocalArchive && folder != .drafts { visibleCache = nil } } }
     @Published var expandedGroups = Set<String>()
     @Published var expandedAccounts = Set<UUID>()
     @Published var mailboxes = [UUID:[IMAPFolder]]()
@@ -80,13 +111,20 @@ private struct CollectedPage {
     private var mailboxRequests = [UUID:UUID]()
     private var mailboxCache = [String:MailboxSnapshot]()
     @Published var selected: String?
+    @Published private(set) var multipleSelection = Set<String>()
     @Published private(set) var receivedFiles = [MailFile]()
     @Published var raw: Data? {
-        didSet { if raw == nil { formattedBody = nil; displayedMail = nil; displayedText = ""; if !receivedFiles.isEmpty { receivedFiles = [] } } }
+        didSet {
+            if displayedMail != nil { displayedMail = nil }
+            displayedSpamSender = nil
+            if raw == nil { formattedBody = nil; displayedText = ""; displayedLinkedText = nil; if !receivedFiles.isEmpty { receivedFiles = [] } }
+        }
     }
     @Published private(set) var formattedBody: HTMLMail?
     @Published private(set) var displayedMail: Letter?
     @Published private(set) var displayedText = ""
+    @Published private(set) var displayedLinkedText: AttributedString?
+    private var displayedSpamSender: String?
     private var bodyCache = ByteCache<RemoteMessageKey,ParsedMail>(budget:64 * 1024 * 1024)
     private let imapPool = IMAPSessionPool()
     private var conversationCache = ByteCache<ConversationCacheKey,ConversationResult>(budget:4 * 1024 * 1024)
@@ -103,7 +141,7 @@ private struct CollectedPage {
     private var loadedTotals = [UUID:Int]()
     private var localSearchCursor: String?
     private var localSearchMore = false
-    @Published var search = ""
+    @Published var search = "" { didSet { if search != oldValue { visibleCache = nil } } }
     @Published var status = ""
     @Published var error: String?
     @Published private(set) var busy = false
@@ -125,6 +163,10 @@ private struct CollectedPage {
     private let openIMAP: (Profile, Secrets?) throws -> IMAP
     private let defaults: UserDefaults
     @Published private(set) var spamRules = [SpamRule]()
+    // Richiesta di file: pagina esterna che sostituisce il codice [allegato] nei messaggi spediti.
+    @Published private(set) var uploadAddress = ""
+    @Published private(set) var uploadSigned = false
+    var readUploadSecret: () throws -> String = UploadService.readSecret
     @Published var confirmSpam = false
     @Published private(set) var filteringSpam = Set<UUID>()
     @Published private(set) var spamIssues = [UUID:String]()
@@ -139,12 +181,18 @@ private struct CollectedPage {
         self.reuseConnections = reuseConnections ?? (openIMAP == nil)
         self.shelf = shelf
         self.defaults = defaults
+        uploadAddress = defaults.string(forKey:"uploadServiceURL") ?? ""
+        uploadSigned = defaults.bool(forKey:"uploadServiceSigned")
         if let data = defaults.data(forKey:"spamRules") {
             do { spamRules = try JSONDecoder().decode([SpamRule].self,from:data) }
             catch { self.error = "Impossibile leggere le regole antispam salvate." }
         }
         if let d = defaults.data(forKey: "profiles") {
-            do { profiles = try JSONDecoder().decode([Profile].self, from: d) }
+            do {
+                let saved = try JSONDecoder().decode([Profile].self,from:d)
+                profiles = saved.map(\.normalizedInput)
+                if saved != profiles { defaults.set(try JSONEncoder().encode(profiles),forKey:"profiles") }
+            }
             catch { self.error = "Impossibile leggere i profili salvati." }
         }
         if let data = defaults.data(forKey:"signatures") {
@@ -202,6 +250,23 @@ private struct CollectedPage {
         guard let selected else { return nil }
         return inbox.first { $0.id == selected }
     }
+    var listSelection: Set<String> {
+        multipleSelection.isEmpty ? Set(selected.map { [$0] } ?? []) : multipleSelection
+    }
+    func setListSelection(_ ids: Set<String>) {
+        guard ids != listSelection else { return }
+        let matching = visible.lazy.filter { ids.contains($0.id) }
+        let accepted = folder == .drafts ? Set(matching.prefix(1).map(\.id)) : Set(matching.map(\.id))
+        let preview = accepted.count == 1 ? accepted.first : nil
+        multipleSelection = accepted.count > 1 ? accepted : []
+        if selected != preview {
+            cancelRead(); raw = nil; selected = preview
+        }
+    }
+    func restrictListSelectionToVisibleRows() {
+        guard !listSelection.isEmpty else { return }
+        setListSelection(listSelection.intersection(visible.map(\.id)))
+    }
     var selectedKey: String? { folder.combinesMail ? selectedRow?.messageKey : selected }
     var selectedDraft: Draft? {
         let id = folder == .drafts ? selected.flatMap(UUID.init(uuidString:)) : selectedRow?.draftID
@@ -217,7 +282,8 @@ private struct CollectedPage {
         if case .mailbox(_,let name) = folder { return name }
         return "INBOX"
     }
-    func saveProfiles(_ all: [Profile]) throws {
+    func saveProfiles(_ input: [Profile]) throws {
+        let all = input.map(\.normalizedInput)
         for p in all where profiles.first(where:{ $0.id == p.id }) != p { invalidateConnections(p.id) }
         defaults.set(try JSONEncoder().encode(all), forKey: "profiles")
         for old in profiles where !all.contains(where: { $0.id == old.id && MailboxSnapshot(old,folders:[]).matches($0) }) {
@@ -272,7 +338,9 @@ private struct CollectedPage {
     private func reloadDrafts() {
         do {
             let result = try shelf.load()
-            drafts = result.drafts
+            let pending = pendingDraftSaves.values.map(\.draft)
+            let onDisk = result.drafts.filter { pendingDraftSaves[$0.id] == nil }
+            drafts = (pending + onDisk).sorted { $0.modified > $1.modified }
             unreadableDraftCount = result.unreadable
             if folder == .drafts, let selected, !drafts.contains(where: { $0.id.uuidString == selected }) {
                 self.selected = nil
@@ -285,8 +353,12 @@ private struct CollectedPage {
         var draft = input
         draft.modified = Date()
         draftSaves.removeValue(forKey:draft.id)?.cancel()
+        let revision = shelf.reserveWrite(draft.id)
+        pendingDraftSaves[draft.id] = (draft,revision)
+        guard try shelf.save(draft,revision:revision) else {
+            throw MailError("La bozza è cambiata durante il salvataggio. Riprova.")
+        }
         pendingDraftSaves[draft.id] = nil
-        try shelf.save(draft)
         drafts.removeAll { $0.id == draft.id }
         drafts.insert(draft,at:0)
     }
@@ -313,8 +385,8 @@ private struct CollectedPage {
         for entry in Array(pendingDraftSaves.values) { try saveDraft(entry.draft) }
     }
     func removeDraft(_ id: UUID) throws {
-        draftSaves.removeValue(forKey:id)?.cancel(); pendingDraftSaves[id] = nil
         try shelf.remove(id)
+        draftSaves.removeValue(forKey:id)?.cancel(); pendingDraftSaves[id] = nil
         drafts.removeAll { $0.id == id }
         if folder == .globalSearch {
             inbox.removeAll { $0.draftID == id }
@@ -336,6 +408,8 @@ private struct CollectedPage {
             try saveDraft(draft)
             return draft
         } catch {
+            // This new draft never opened in the editor. Its attachment copies are rolled back too.
+            pendingDraftSaves[draft.id] = nil
             for item in copied { try? shelf.removeAttachment(item,from:draft.id) }
             throw error
         }
@@ -345,7 +419,9 @@ private struct CollectedPage {
                  copy: ((Profile,String,String,Bool) throws -> Void)? = nil) async throws {
         guard delivering.insert(input.id).inserted else { throw MailError("Operazione già in corso per questo messaggio.") }
         defer { delivering.remove(input.id) }
-        var draft = drafts.first { $0.id == input.id && $0.submitted } ?? input
+        let submittedDraft = pendingDraftSaves[input.id]?.draft
+        var draft = submittedDraft.flatMap { $0.submitted ? $0 : nil }
+            ?? drafts.first { $0.id == input.id && $0.submitted } ?? input
         let retryCopy = draft.submitted
         let session = sessionPasswords[p.id]
         let epoch = connectionEpochs[p.id] ?? UUID(); connectionEpochs[p.id] = epoch
@@ -368,16 +444,30 @@ private struct CollectedPage {
             }
         }
         if !retryCopy {
-            let recipients = try mailboxList(draft.to)
+            let lists = try deliveryRecipients(to:draft.to,cc:draft.cc,bcc:draft.bcc)
+            // La busta SMTP comprende tutti; nel messaggio compaiono solo A e Cc.
+            let recipients = lists.to + lists.cc + lists.bcc
+            let (content, uploadLink) = try await resolvingUploadLink(input)
             let message = try await Task.detached { [shelf] in
-                try makeMessage(from:p.address,to:recipients,subject:input.subject,body:input.outgoingBody,attachments:shelf.files(input),replyReferences:input.replyReferences)
+                try makeMessage(from:p.address,senderName:p.senderName,to:lists.to,cc:lists.cc,subject:input.subject,body:content.outgoingBody,attachments:shelf.files(input),replyReferences:input.replyReferences,uploadLink:uploadLink)
             }.value
             draft.senderID = p.id
-            draft.copyFolder = p.usesIMAP ? p.sentMailbox : nil
+            // Senza una scelta esplicita serve l'elenco delle cartelle per trovare quella degli inviati.
+            if p.usesIMAP, p.sentMailbox == nil, p.providerKeepsSent != true, !p.providerSavesSentMail, mailboxes[p.id] == nil {
+                await loadMailboxes(p)
+            }
+            draft.copyFolder = sentCopyFolder(for:p)
             draft.copyAccount = draft.copyFolder == nil ? nil : SentCopyAccount(p)
-            try shelf.keepMessage(message,id:draft.id)
+            try shelf.keepMessage(sentCopy(of:message,bcc:lists.bcc),id:draft.id)
             draft.transmitting = true
-            try saveDraft(draft)
+            do { try saveDraft(draft) }
+            catch {
+                if let pending = pendingDraftSaves[draft.id] {
+                    draft.transmitting = false
+                    pendingDraftSaves[draft.id] = (draft,pending.revision)
+                }
+                throw error
+            }
             do { try await Task.detached { try send(p,recipients,message) }.value }
             catch {
                 draft.transmitting = error is SMTPDeliveryUncertain
@@ -392,13 +482,60 @@ private struct CollectedPage {
             let message = try shelf.message(draft.id)
             do {
                 if let copy { try await Task.detached { try copy(p,folder,message,retryCopy) }.value }
-                else { try await withIMAP(p) { try $0.appendSent(message,to:folder,retry:retryCopy) } }
+                else {
+                    // Il tempo concesso cresce con la dimensione, come per l'invio SMTP.
+                    let allowed = 120 + Double(message.utf8.count) / 16384
+                    try await withIMAP(p,timeout:allowed) { try $0.appendSent(message,to:folder,retry:retryCopy) }
+                }
             }
             catch { throw MailError("Messaggio già inviato. Copia in Inviati da completare: " + error.localizedDescription) }
         }
         try removeDraft(draft.id)
         conversationRevision += 1
         status = draft.copyFolder == nil ? "Messaggio accettato dal server SMTP." : "Messaggio inviato e copiato nella cartella scelta."
+    }
+    // Salva la pagina di caricamento. Un indirizzo vuoto disattiva la funzione; il segreto è facoltativo.
+    func saveUploadService(address: String, secret: String, writeSecret: (String) throws -> Void = UploadService.saveSecret) throws {
+        let value = address.trimmingCharacters(in:.whitespacesAndNewlines)
+        if !value.isEmpty { _ = try UploadService(address:value).link() }
+        let kept = value.isEmpty ? "" : secret.trimmingCharacters(in:.whitespacesAndNewlines)
+        try writeSecret(kept)
+        defaults.set(value,forKey:"uploadServiceURL")
+        defaults.set(!kept.isEmpty,forKey:"uploadServiceSigned")
+        uploadAddress = value; uploadSigned = !kept.isEmpty
+    }
+    // Link pronto da incollare altrove (altro programma di posta, messaggistica): è lo stesso che
+    // prenderebbe il posto di [allegato], firmato se la pagina lo richiede.
+    func uploadLink() async throws -> String {
+        guard !uploadAddress.isEmpty else {
+            throw MailError("Pagina di caricamento non impostata. Apri «Richiesta di file…» e indica l’indirizzo.")
+        }
+        var service = UploadService(address:uploadAddress)
+        if uploadSigned {
+            let read = readUploadSecret
+            service.secret = try await Task.detached { try read() }.value
+            guard !service.secret.isEmpty else {
+                throw MailError("Il segreto della pagina di caricamento non è più nel Portachiavi. Apri «Richiesta di file…» e salvalo di nuovo.")
+            }
+        }
+        return try service.link()
+    }
+    // Testo da spedire: nel solo testo scritto dall'utente, mai nella citazione, [allegato] diventa il link.
+    // Il link torna anche a parte: serve a mostrarlo come «carica il file» nella versione HTML.
+    private func resolvingUploadLink(_ input: Draft) async throws -> (draft: Draft, link: String?) {
+        guard UploadService.contains(input.body), !uploadAddress.isEmpty else { return (input, nil) }
+        let link = try await uploadLink()
+        var output = input
+        output.body = input.body.replacingOccurrences(of:UploadService.marker,with:link,options:.caseInsensitive)
+        return (output, link)
+    }
+    // Cartella per la copia degli inviati: quella scelta nel profilo, altrimenti quella rilevata
+    // sul server. Prima, senza una scelta esplicita, il messaggio spedito non restava da nessuna parte.
+    func sentCopyFolder(for p: Profile) -> String? {
+        guard p.usesIMAP, p.providerKeepsSent != true else { return nil }
+        if let chosen = p.sentMailbox, !chosen.isEmpty { return chosen }
+        guard !p.providerSavesSentMail else { return nil }
+        return primaryMailbox(.sent,for:p)
     }
     func senders(readSecrets: (UUID) throws -> Secrets = Secrets.read) throws -> [Profile] {
         senderIssues = []
@@ -417,7 +554,7 @@ private struct CollectedPage {
     }
     func store(_ input: Profile, secrets: Secrets, previous: Secrets?, asDraft: Bool, sessionOnly: Bool = false,
                writeSecrets: (Secrets, UUID) throws -> Void = { try $0.save($1) }) throws {
-        var p = input
+        var p = input.normalizedInput
         if let id = p.signatureID, !signatures.contains(where:{ $0.id == id }) {
             p.signatureID = nil
             p.signatureBelowQuote = false
@@ -586,6 +723,10 @@ private struct CollectedPage {
         mailboxRequests[p.id] = token; loadingMailboxes.insert(p.id); mailboxIssues[p.id] = nil
         return token
     }
+    private func beginMailboxDiscoveryIfNeeded(_ p: Profile) -> UUID? {
+        guard p.usesIMAP, mailboxes[p.id] == nil, !loadingMailboxes.contains(p.id) else { return nil }
+        return beginMailboxes(p)
+    }
     private func currentMailboxRequest(_ p: Profile, token: UUID) -> Bool {
         mailboxRequests[p.id] == token && profiles.contains {
             $0.id == p.id && MailboxSnapshot(p,folders:[]).matches($0)
@@ -604,7 +745,7 @@ private struct CollectedPage {
     }
     func select(_ f: Folder) {
         collectionTask?.cancel(); collecting = false; collectionNote = ""
-        cancelList(); cancelRead(); viewRequest = UUID(); folder = f; selected = nil; raw = nil
+        cancelList(); cancelRead(); viewRequest = UUID(); folder = f; multipleSelection = []; selected = nil; raw = nil
         search = ""; status = ""; inbox = []; total = 0; limit = 50; hasMoreMessages = false
         searchProgress.removeAll(); moreAccounts.removeAll(); loadedTotals.removeAll(); localSearchCursor = nil; localSearchMore = false
         if profile != nil || f.combinesMail { refresh() }
@@ -661,6 +802,7 @@ private struct CollectedPage {
         archivePaths = Array(Set(archived.compactMap(group))).sorted()
         groups = Array(Set(archivePaths.compactMap { $0.split(separator:"/").first.map(String.init) })).sorted()
         localRowCache.removeAll()
+        if folder.isLocalArchive { visibleCache = nil }
     }
     func localRows(in groupName: String, kind: MailboxKind = .all) -> [Row] {
         let key = Folder.local(groupName,kind)
@@ -680,6 +822,7 @@ private struct CollectedPage {
         return rows
     }
     var visible: [Row] {
+        if let visibleCache { return visibleCache }
         let rows: [Row]
         switch folder {
         case .archive(let group): rows = group.map { localRows(in:$0) } ?? archived
@@ -695,8 +838,13 @@ private struct CollectedPage {
         case .globalSearch: return inbox
         case .unified,.inbox,.mailbox: rows = inbox
         }
-        guard !search.isEmpty else { return rows }
-        return rows.filter { $0.subject.localizedCaseInsensitiveContains(search) || $0.from.localizedCaseInsensitiveContains(search) || $0.date.localizedCaseInsensitiveContains(search) }
+        if search.isEmpty {
+            if folder == .drafts { visibleCache = rows }
+            return rows
+        }
+        let filtered = rows.filter { $0.subject.localizedCaseInsensitiveContains(search) || $0.from.localizedCaseInsensitiveContains(search) || $0.date.localizedCaseInsensitiveContains(search) }
+        visibleCache = filtered
+        return filtered
     }
     private enum RequestKind { case list, mutation }
     private func updateBusy() { busy = loadingList || loadingMessage || !mutationRequests.isEmpty }
@@ -787,15 +935,15 @@ private struct CollectedPage {
         let name = mailboxName
         let flagsAtStart = flagRevision
         let token = UUID()
-        let foldersToken = p.usesIMAP ? beginMailboxes(p) : nil
+        let foldersToken = beginMailboxDiscoveryIfNeeded(p)
         remote(p, kind:.list, token: token, onFailure:{ error in
             if let foldersToken { self.failMailboxes(p,token:foldersToken,error:error) }
         }, { session -> (rows: [Row], total: Int) in
             switch session {
             case .imap(let client):
-                let folders = try client.folders()
-                DispatchQueue.main.async {
-                    if let foldersToken { self.finishMailboxes(p,token:foldersToken,folders:folders) }
+                if let foldersToken {
+                    let folders = try client.folders()
+                    DispatchQueue.main.async { self.finishMailboxes(p,token:foldersToken,folders:folders) }
                 }
                 return try client.list(name, limit:more ? 50 : n,before:before)
             case .pop(let client): return try client.list(limit:more ? 50 : n,excluding:excluded)
@@ -839,7 +987,8 @@ private struct CollectedPage {
     private func presentContent(_ content: ParsedMail, id: String, token: UUID, mark: RemoteMessageKey? = nil) -> Bool {
         guard reading == token, selected == id, !Task.isCancelled else { return false }
         formattedBody = content.html; receivedFiles = content.files; raw = content.data
-        displayedMail = content.letter; displayedText = content.text
+        displayedSpamSender = content.spamSender
+        displayedMail = content.letter; displayedText = content.text; displayedLinkedText = content.linkedText
         if let i = inbox.firstIndex(where:{ $0.id == id }) { inbox[i].hasAttachments = !content.files.isEmpty; inbox[i].attachmentStatusKnown = true }
         if let i = archived.firstIndex(where:{ $0.id == id }) { archived[i].hasAttachments = !content.files.isEmpty; archived[i].attachmentStatusKnown = true }
         loadingMessage = false; updateBusy()
@@ -935,6 +1084,12 @@ private struct CollectedPage {
     func trashArchivedMessage(trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
         guard !scanning, profile == nil, folder != .drafts,
               let root, let selected, let file = visible.first(where: { $0.id == selected })?.url else { return }
+        try Self.trashArchiveFile(file, under: root, trash: trash)
+        removeDisplayedMessage(selected,archive:true)
+        status = "Messaggio spostato nel Cestino del Mac."
+    }
+    nonisolated private static func trashArchiveFile(_ file: URL, under root: URL,
+        trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
         let relative = file.standardizedFileURL.pathComponents.dropFirst(root.standardizedFileURL.pathComponents.count)
         let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
         guard !relative.isEmpty,
@@ -944,37 +1099,48 @@ private struct CollectedPage {
             throw MailError("Il file del messaggio è cambiato. Aggiorna l’archivio.")
         }
         try trash(file)
-        removeDisplayedMessage(selected,archive:true)
-        status = "Messaggio spostato nel Cestino del Mac."
     }
     // Choose neighbours in the filtered, visible order. Do not steal a selection
     // that the user changed while the server was completing the operation.
     private func removeDisplayedMessage(_ id: String, archive: Bool = false) {
+        removeDisplayedMessages([id], archivedIDs: archive ? [id] : [])
+    }
+    private func removeDisplayedMessages(_ ids: Set<String>, archivedIDs: Set<String>) {
+        guard !ids.isEmpty else { return }
         let rows = visible
+        let selection = listSelection, affected = selection.intersection(ids)
         let neighbours: [String]
-        if let index = rows.firstIndex(where: { $0.id == id }) {
-            neighbours = rows.dropFirst(index + 1).map(\.id) + rows.prefix(index).reversed().map(\.id)
+        if !affected.isEmpty, let last = rows.lastIndex(where: { affected.contains($0.id) }) {
+            neighbours = rows.dropFirst(last + 1).map(\.id) + rows.prefix(last).reversed().map(\.id)
         } else { neighbours = [] }
-        let removed = inbox.contains { $0.id == id }
-        inbox.removeAll { $0.id == id }
-        if removed { total = max(0,total - 1) }
-        if archive { archived.removeAll { $0.id == id } }
-        if selected == id {
-            cancelRead(); raw = nil
+        let previousCount = inbox.count
+        inbox.removeAll { ids.contains($0.id) }
+        if previousCount != inbox.count { total = max(0,total - (previousCount - inbox.count)) }
+        if !archivedIDs.isEmpty { archived.removeAll { archivedIDs.contains($0.id) } }
+        if !affected.isEmpty {
             let remaining = Set(visible.map(\.id))
-            selected = neighbours.first { remaining.contains($0) }
+            let surviving = selection.intersection(remaining)
+            if !surviving.isEmpty { setListSelection(surviving) }
+            else { setListSelection(Set(neighbours.first(where: remaining.contains).map { [$0] } ?? [])) }
         }
     }
     private func removeRemoteMessage(_ key: RemoteMessageKey) {
+        if let id = removeFromCacheAndFindRow(key) { removeDisplayedMessage(id) }
+    }
+    private func removeFromCacheAndFindRow(_ key: RemoteMessageKey) -> String? {
         bodyCache.remove(key)
-        guard profiles.contains(where:key.matches) else { return }
-        if let row = inbox.first(where:{ row in
+        guard profiles.contains(where:key.matches) else { return nil }
+        return inbox.first(where:{ row in
             row.messageKey == key.uid && (row.origin == RemoteMailbox(account:key.account,name:key.folder) ||
                 (!folder.combinesMail && row.origin == nil && profile?.id == key.account && mailboxName == key.folder))
-        }) { removeDisplayedMessage(row.id) }
+        })?.id
     }
     func primaryMailbox(_ kind: MailboxKind) -> String? {
-        guard let p = profile, p.usesIMAP else { return nil }
+        guard let p = profile else { return nil }
+        return primaryMailbox(kind, for: p)
+    }
+    private func primaryMailbox(_ kind: MailboxKind, for p: Profile) -> String? {
+        guard p.usesIMAP else { return nil }
         let configured: String?
         switch kind { case .junk: configured = p.junkMailbox; case .trash: configured = p.trashMailbox; case .archive: configured = p.archiveMailbox; default: configured = nil }
         if let configured, configured.uppercased() != "INBOX", mailboxes[p.id]?.contains(where:{ $0.name == configured }) == true { return configured }
@@ -987,7 +1153,10 @@ private struct CollectedPage {
         profile?.usesIMAP == true && selectedKey != nil && raw != nil &&
             !busy && !moving && selectedDraft == nil
     }
-    var spamSender: String? { raw.flatMap { SpamRule.sender(Letter($0)["from"]) } }
+    var spamSender: String? {
+        if displayedMail != nil { return displayedSpamSender }
+        return raw.flatMap { SpamRule.sender(Letter($0)["from"]) }
+    }
     func subject(_ subject: String, from: String, profile p: Profile?) -> String {
         guard let p, SpamRule.decision(from,profile:p,rules:spamRules) == false else { return subject }
         return SpamRule.cleanSubject(subject)
@@ -1158,11 +1327,150 @@ private struct CollectedPage {
         return ([mailboxName, "INBOX"] + [p.sentMailbox, primaryMailbox(.sent)].compactMap { $0 })
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
-    func withIMAP<T>(_ p: Profile, _ operation: @escaping (IMAP) throws -> T) async throws -> T {
-        try await withIMAPConnection(p) { try operation($0) }
+
+    private func origin(of row: Row) -> (Profile, String)? {
+        guard row.url == nil, row.draftID == nil else { return nil }
+        if let origin = row.origin, let account = profiles.first(where: { $0.id == origin.account && !$0.isDraft }) {
+            return (account, origin.name)
+        }
+        if !folder.combinesMail, let profile, !profile.isDraft { return (profile, mailboxName) }
+        return nil
     }
-    private func withIMAPConnection<T>(_ p: Profile, _ operation: @Sendable @escaping (IMAP) async throws -> T) async throws -> T {
-        let session = sessionPasswords[p.id], control = MailOperation()
+    var batchDestinations: [IMAPFolder] {
+        guard !multipleSelection.isEmpty else { return [] }
+        let rows = visible.filter { multipleSelection.contains($0.id) }
+        let origins = rows.compactMap { origin(of: $0) }
+        guard origins.count == multipleSelection.count, let first = origins.first, first.0.usesIMAP,
+              origins.allSatisfy({ $0.0.id == first.0.id }) else { return [] }
+        let sources = Set(origins.map(\.1))
+        let junk = primaryMailbox(.junk, for: first.0)
+        return (mailboxes[first.0.id] ?? []).filter { box in
+            !sources.contains(box.name) && box.name != junk &&
+                !(box.name.uppercased() == "INBOX" && junk.map(sources.contains) == true)
+        }
+    }
+    func messageBatch(_ action: MessageBatchAction) -> MessageBatch? {
+        guard !multipleSelection.isEmpty, !busy, !moving else { return nil }
+        let rows = visible.filter { multipleSelection.contains($0.id) }
+        guard rows.count == multipleSelection.count else { return nil }
+        let destination: String?
+        if case .move(let mailbox) = action {
+            guard batchDestinations.contains(where: { $0.name == mailbox }) else { return nil }
+            destination = mailbox
+        } else { destination = nil }
+        var items = [MessageBatch.Item](), permanent = 0, local = 0
+        for row in rows {
+            if case .trash = action, row.draftID == nil, let file = row.url, let root, !scanning {
+                local += 1
+                items.append(.init(id: row.id, subject: row.subject, operation: .archiveTrash(root: root, file: file)))
+                continue
+            }
+            guard let (p, source) = origin(of: row) else { return nil }
+            let operation: MessageBatch.RemoteAction
+            switch action {
+            case .mark(let seen):
+                guard p.usesIMAP else { return nil }
+                operation = .mark(seen: seen)
+            case .archive:
+                guard let archive = primaryMailbox(.archive, for: p), archive != source,
+                      archive != primaryMailbox(.junk, for: p) else { return nil }
+                operation = .move(archive)
+            case .move:
+                guard let destination else { return nil }
+                operation = .move(destination)
+            case .trash:
+                if p.usesIMAP {
+                    guard let trash = primaryMailbox(.trash, for: p), trash != primaryMailbox(.junk, for: p) else { return nil }
+                    if trash == source { permanent += 1; operation = .delete }
+                    else { operation = .move(trash) }
+                } else { permanent += 1; operation = .delete }
+            }
+            let key = RemoteMessageKey(p, folder: source, uid: row.messageKey)
+            items.append(.init(id: row.id, subject: row.subject, operation: .remote(key,operation)))
+        }
+        let title: String
+        switch action {
+        case .mark(let seen): title = seen ? "Segna come letti" : "Segna come non letti"
+        case .archive: title = "Archivia"
+        case .move(let mailbox): title = "Sposta in " + IMAPFolder(name: mailbox).title
+        case .trash:
+            if permanent == items.count { title = "Elimina dal server" }
+            else if permanent > 0 { title = "Sposta o elimina" }
+            else { title = "Sposta nel Cestino" }
+        }
+        return MessageBatch(view: viewRequest, items: items, title: title, permanentCount: permanent, localTrashCount: local)
+    }
+
+    func runMessageBatch(_ batch: MessageBatch) {
+        guard !busy, !moving, batch.view == viewRequest,
+              Set(batch.items.map(\.id)) == multipleSelection,
+              multipleSelection.isSubset(of: Set(visible.map(\.id))) else {
+            error = "La selezione o la casella è cambiata. Scegli di nuovo i messaggi."
+            return
+        }
+        moving = true
+        status = "Operazione su \(batch.count) messaggi…"
+        Task {
+            defer { moving = false }
+            var completed = [MessageBatch.Item](), failures = [String]()
+            for item in batch.items {
+                do {
+                    switch item.operation {
+                    case .archiveTrash(let originalRoot, let file):
+                        guard root == originalRoot else { throw MailError("L’archivio selezionato è cambiato.") }
+                        try await Task.detached { try Self.trashArchiveFile(file, under: originalRoot) }.value
+                    case .remote(let key, let action):
+                        if case .mark = action, let pending = pendingSeen[key]?.task { await pending.value }
+                        guard let profile = profiles.first(where: key.matches), !profile.isDraft else {
+                            throw MailError("Il profilo di posta è cambiato.")
+                        }
+                        try await withIncoming(profile) { connection in
+                            switch (connection, action) {
+                            case (.imap(let client), .mark(let seen)): try client.mark(key.uid, folder: key.folder, seen: seen)
+                            case (.imap(let client), .move(let target)): _ = try client.move(key.uid, folder: key.folder, to: target)
+                            case (.imap(let client), .delete): try client.delete(key.uid, folder: key.folder)
+                            case (.pop(let client), .delete): _ = try client.act(uid: key.uid, delete: true)
+                            default: throw MailError("Questa operazione non è disponibile per l’account.")
+                            }
+                        }
+                        if case .mark(let seen) = action { confirmRead(key, unread: !seen) }
+                    }
+                    completed.append(item)
+                } catch { failures.append(item.subject + " · " + error.localizedDescription) }
+            }
+            var removed = Set<String>(), local = Set<String>(), destinations = Set<RemoteMailbox>()
+            var mailboxChanged = false
+            for item in completed {
+                switch item.operation {
+                case .archiveTrash(let originalRoot, _):
+                    if root == originalRoot { local.insert(item.id); removed.insert(item.id) }
+                case .remote(let key, let action):
+                    if case .mark = action { continue }
+                    if case .move(let name) = action {
+                        lastMove = nil
+                        if profiles.contains(where:key.matches) { destinations.insert(RemoteMailbox(account:key.account,name:name)) }
+                    }
+                    mailboxChanged = true
+                    if let id = removeFromCacheAndFindRow(key) { removed.insert(id) }
+                }
+            }
+            if mailboxChanged || !local.isEmpty { listRevision += 1 }
+            removeDisplayedMessages(removed, archivedIDs: local)
+            let summary = "\(completed.count) di \(batch.count) messaggi elaborati."
+            if viewRequest == batch.view { status = summary }
+            if !failures.isEmpty {
+                error = ([summary] + failures.prefix(5) + (failures.count > 5 ? ["Altri \(failures.count - 5) messaggi non elaborati."] : [])).joined(separator: "\n")
+            }
+            if !folder.combinesMail, let profile,
+               destinations.contains(RemoteMailbox(account:profile.id,name:mailboxName)) { refresh() }
+        }
+    }
+
+    func withIMAP<T>(_ p: Profile, timeout: TimeInterval = 120, _ operation: @escaping (IMAP) throws -> T) async throws -> T {
+        try await withIMAPConnection(p,timeout:timeout) { try operation($0) }
+    }
+    private func withIMAPConnection<T>(_ p: Profile, timeout: TimeInterval = 120, _ operation: @Sendable @escaping (IMAP) async throws -> T) async throws -> T {
+        let session = sessionPasswords[p.id], control = MailOperation(timeout:timeout)
         let epoch = connectionEpochs[p.id] ?? UUID(); connectionEpochs[p.id] = epoch
         let key = IMAPLeaseKey(p,epoch:epoch), pooled = reuseConnections, pool = imapPool, system = systemIMAP
         let task = Task.detached { [openIMAP] in
@@ -1305,7 +1613,13 @@ extension Store {
 
     private func accountPage(_ p: Profile, criteria: MailSearch?, more: Bool, count: Int,
                              previous: [Row], progress initial: AccountSearchProgress?) async -> CollectedPage {
-        let token = p.usesIMAP ? beginMailboxes(p) : nil
+        let searchNeedsFolders = p.usesIMAP && criteria != nil && initial?.pendingFolders == nil
+        let token: UUID?
+        if searchNeedsFolders {
+            token = loadingMailboxes.contains(p.id) ? nil : beginMailboxes(p)
+        } else {
+            token = criteria == nil ? beginMailboxDiscoveryIfNeeded(p) : nil
+        }
         let before = more ? oldestUID(previous) : nil
         let excluded = more ? Set(previous.map(\.messageKey)) : []
         do {
@@ -1316,24 +1630,43 @@ extension Store {
                 }
                 switch session {
                 case .imap(let client):
-                    let folders = try client.folders()
-                    DispatchQueue.main.async { if let token { self.finishMailboxes(p,token:token,folders:folders) } }
+                    var folders = [IMAPFolder]()
+                    if token != nil || searchNeedsFolders {
+                        folders = try client.folders()
+                        if let token {
+                            let discovered = folders
+                            DispatchQueue.main.async { self.finishMailboxes(p,token:token,folders:discovered) }
+                        }
+                    }
                     if let criteria {
                         var progress = initial ?? AccountSearchProgress()
-                        if progress.folders.isEmpty { progress.folders = folders }
+                        // Posta in arrivo e Inviati per prime: in ordine alfabetico finivano oltre la prima pagina.
+                        var pending = ArraySlice(progress.pendingFolders ?? IMAPFolder.searchOrder(folders).map { FolderSearchProgress(mailbox:$0) })
+                        var retry = [FolderSearchProgress]()
                         var visited = 0
-                        while progress.index < progress.folders.count && page.rows.count < 50 && visited < 10 {
+                        while page.rows.count < 50, visited < 10, var next = pending.popFirst() {
                             try Task.checkCancellation(); try MailOperation.current?.check()
-                            let box = progress.folders[progress.index]
+                            visited += 1
+                            let box = next.mailbox
                             do {
-                                add(try client.search(criteria,folder:box.name,limit:50 - page.rows.count,before:progress.cursor),in:box.name)
-                                progress.cursor = client.searchCursor
-                                if client.searchHasMore { break }
+                                add(try client.search(criteria,folder:box.name,limit:50 - page.rows.count,before:next.cursor),in:box.name)
+                                if client.searchHasMore {
+                                    next.cursor = client.searchCursor
+                                    next.issue = nil
+                                    pending.insert(next,at:pending.startIndex)
+                                    break
+                                }
                             } catch is CancellationError { throw CancellationError() }
-                            catch { page.issues.append(p.displayName + " / " + box.title + " · " + error.localizedDescription) }
-                            progress.index += 1; progress.cursor = nil; visited += 1
+                            catch {
+                                next.issue = p.displayName + " / " + box.title + " · " + error.localizedDescription
+                                retry.append(next)
+                            }
                         }
-                        page.more = progress.index < progress.folders.count
+                        // Failed folders keep their cursor and go behind the unvisited folders.
+                        let remaining = Array(pending) + retry
+                        progress.pendingFolders = remaining
+                        page.issues = remaining.compactMap(\.issue)
+                        page.more = !remaining.isEmpty
                         page.progress = progress; page.total = page.rows.count
                     } else {
                         let result = try client.list("INBOX",limit:more ? 50 : count,before:before)
@@ -1379,6 +1712,11 @@ extension Store {
             let valid = Set(accounts.map(\.id))
             results.removeAll { $0.origin.map { !valid.contains($0.account) } ?? (criteria == nil) }
             totals = totals.filter { valid.contains($0.key) }
+            @MainActor func removeDiscardedDrafts() {
+                guard criteria != nil else { return }
+                let liveDrafts = Set(drafts.map(\.id))
+                results.removeAll { $0.draftID.map { !liveDrafts.contains($0) } ?? false }
+            }
             await withTaskGroup(of:CollectedPage.self) { group in
                 if searchLocal, let criteria {
                     group.addTask {
@@ -1411,8 +1749,9 @@ extension Store {
                             if page.more { moreAccounts.insert(id) } else { moreAccounts.remove(id) }
                             if let state = page.progress { searchProgress[id] = state }
                         } else { localSearchMore = page.more; localSearchCursor = page.localCursor }
-                    }
+                    } else if criteria != nil, let id = page.account { moreAccounts.insert(id) }
                     issues += page.issues
+                    removeDiscardedDrafts()
                     inbox = mergeReadFlags(results,since:flags).sorted { ($0.sentAt ?? .distantPast,$0.id) > ($1.sentAt ?? .distantPast,$1.id) }
                     total = criteria == nil ? totals.values.reduce(0,+) : inbox.count
                     hasMoreMessages = !moreAccounts.isEmpty || localSearchMore
@@ -1421,7 +1760,9 @@ extension Store {
                     if page.account != nil && next < active.count { addAccount(active[next]); next += 1 }
                 }
             }
-            guard !Task.isCancelled, revision == listRevision else { return }
+            guard !Task.isCancelled else { return }
+            guard revision == listRevision else { refresh(); return }
+            removeDiscardedDrafts()
             inbox = mergeReadFlags(results,since:flags).sorted { ($0.sentAt ?? .distantPast,$0.id) > ($1.sentAt ?? .distantPast,$1.id) }
             total = criteria == nil ? totals.values.reduce(0,+) : inbox.count
             hasMoreMessages = !moreAccounts.isEmpty || localSearchMore

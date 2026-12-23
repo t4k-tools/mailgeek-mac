@@ -48,10 +48,10 @@ struct ProfileForm: View {
     @ViewState private var keychainIssue = ""
     @ViewState private var problem = ""
     init(store: Store, p: Profile) {
-        self.store = store; self._p = State(initialValue: p)
+        self.store = store; self._p = State(initialValue: p.normalizedInput)
     }
     private func verifyAccount() {
-        let config = p, passwords = secret
+        let config = p.normalizedInput, passwords = secret
         incomingIssue = "Verifica in corso…"; smtpIssue = "Verifica in corso…"; checking = true
         p.incomingCheckedAt = nil; p.smtpCheckedAt = nil
         Task {
@@ -78,12 +78,13 @@ struct ProfileForm: View {
             LabeledContent("Connessione SMTP",value:resultText(smtpIssue,p.smtpCheckedAt))
             Button("Verifica account") { verifyAccount() }
             if p.usesIMAP {
-                Picker("Copia degli inviati",selection:$p.sentMailbox) {
-                    Text("Gestita dal provider").tag(nil as String?)
+                Picker("Copia degli inviati",selection:sentCopy) {
+                    Text(automaticSentTitle).tag(SentCopy.automatic)
+                    Text("Nessuna copia: la conserva il provider").tag(SentCopy.provider)
                     if let saved = p.sentMailbox, !boxes.contains(where:{ $0.name == saved }) {
-                        Text(IMAPFolder(name:saved).title).tag(Optional(saved))
+                        Text(IMAPFolder(name:saved).title).tag(SentCopy.folder(saved))
                     }
-                    ForEach(boxes) { box in Text(box.title).tag(Optional(box.name)) }
+                    ForEach(boxes) { box in Text(box.title).tag(SentCopy.folder(box.name)) }
                 }
                 specialFolder("Spam",selection:$p.junkMailbox)
                 specialFolder("Cestino",selection:$p.trashMailbox)
@@ -91,6 +92,27 @@ struct ProfileForm: View {
                 if boxes.isEmpty { Text("Verifica l’account per caricare le cartelle IMAP.").font(.caption) }
             }
         }.padding()
+    }
+    // Tre scelte distinte: rilevamento automatico, nessuna copia, oppure una cartella precisa.
+    private enum SentCopy: Hashable { case automatic, provider, folder(String) }
+    private var sentCopy: Binding<SentCopy> {
+        Binding(get: {
+            if let saved = p.sentMailbox { return .folder(saved) }
+            return p.providerKeepsSent == true ? .provider : .automatic
+        }, set: { choice in
+            switch choice {
+            case .automatic: p.sentMailbox = nil; p.providerKeepsSent = nil
+            case .provider: p.sentMailbox = nil; p.providerKeepsSent = true
+            case .folder(let name): p.sentMailbox = name; p.providerKeepsSent = nil
+            }
+        })
+    }
+    private var automaticSentTitle: String {
+        if p.providerSavesSentMail { return "Automatica: la conserva il provider" }
+        if let box = MailboxNode.primaryFolders(boxes).first(where:{ $0.kind == .sent }) {
+            return "Automatica: " + IMAPFolder(name:box.id).title
+        }
+        return "Automatica: cartella Inviati del server"
     }
     private func specialFolder(_ title: String, selection: Binding<String?>) -> some View {
         Picker(title,selection:selection) {
@@ -111,6 +133,8 @@ struct ProfileForm: View {
             Form {
                 TextField("Nome del profilo", text: $p.name)
                 TextField("Indirizzo email", text: $p.address)
+                TextField("Nome del mittente", text: Binding(get: { p.senderName ?? "" }, set: { p.senderName = $0.isEmpty ? nil : $0 }),
+                          prompt: Text("Come appare ai destinatari, per esempio Mario Rossi"))
             }
             VStack(spacing: 0) {
                 Picker("Impostazioni del profilo", selection: $tab) {
@@ -205,7 +229,7 @@ struct ProfileForm: View {
                 else if p.hasStoredPasswords != false && store.profiles.contains(where:{ $0.id == p.id }) { secret = try Secrets.read(p.id) }
                 original = secret
             } catch {
-                keychainIssue = "Portachiavi non disponibile. Puoi usare le password per questa sessione oppure sbloccare il Portachiavi e riaprire il profilo."
+                keychainIssue = error.localizedDescription
             }
         }
         .onChange(of:[p.popHost,String(p.popPort),p.popUser,String(p.usesIMAP)]) { _ in
@@ -255,6 +279,63 @@ struct ContactsForm: View {
     }
 }
 
+// Impostazione della pagina esterna usata dal codice [allegato].
+struct UploadServiceForm: View {
+    @ObservedObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var address = ""
+    @ViewState private var secret = ""
+    @ViewState private var problem = ""
+    @ViewState private var loaded = false
+    @ViewState private var copied = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Richiesta di file").font(.title2.bold())
+            Text("Scrivi [allegato] nel testo di un messaggio. All’invio diventa la scritta «carica il file», con il link a una pagina dove il destinatario carica il file e ottiene un indirizzo da incollare nella risposta: il file non passa dalla posta.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Form {
+                TextField("Pagina di caricamento", text: $address, prompt: Text("https://esempio.it/carica/"))
+                SecureField("Segreto dei link", text: $secret, prompt: Text("Facoltativo"))
+            }
+            Text("Lascia vuoto l’indirizzo per disattivare la funzione. Il segreto serve solo se la pagina accetta esclusivamente link firmati: in quel caso ogni link vale 30 giorni. Viene custodito nel Portachiavi.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !problem.isEmpty { Text(problem).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Button("Apri la pagina") {
+                    do {
+                        let link = try UploadService(address: address, secret: secret.trimmingCharacters(in: .whitespacesAndNewlines)).link()
+                        if let url = URL(string: link) { NSWorkspace.shared.open(url) }
+                        problem = ""
+                    } catch { problem = error.localizedDescription }
+                }.disabled(address.trimmingCharacters(in: .whitespaces).isEmpty).help("Apre nel browser il link che riceverebbe il destinatario")
+                Button(copied ? "Copiato" : "Copia link") {
+                    do {
+                        UploadService.copy(try UploadService(address: address, secret: secret.trimmingCharacters(in: .whitespacesAndNewlines)).link())
+                        problem = ""; copied = true
+                    } catch { problem = error.localizedDescription }
+                }.disabled(address.trimmingCharacters(in: .whitespaces).isEmpty).help("Copia negli appunti un link da incollare in un altro programma di posta o in un messaggio")
+                Spacer()
+                Button("Annulla") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Salva") {
+                    do { try store.saveUploadService(address: address, secret: secret); dismiss() }
+                    catch { problem = error.localizedDescription }
+                }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 500)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            address = store.uploadAddress
+            guard store.uploadSigned else { return }
+            do { secret = try store.readUploadSecret() }
+            catch { problem = error.localizedDescription }
+        }
+        // Dopo una modifica il link copiato non corrisponde più ai campi.
+        .onChange(of: address) { _ in copied = false }
+        .onChange(of: secret) { _ in copied = false }
+    }
+}
+
 struct ComposeForm: View {
     @ObservedObject var store: Store
     @Environment(\.dismiss) private var dismiss
@@ -267,8 +348,14 @@ struct ComposeForm: View {
     @ViewState private var problem = ""
     @ViewState private var discard = false
     @ViewState private var confirmRetry = false
+    @ViewState private var confirmMissingAttachment = false
     @ViewState private var setup: Editor?
+    @ViewState private var showCopies = false
     @AppStorage("contacts") private var saved = ""
+    // Cc e Ccn sono facoltativi nella bozza: un campo vuoto non viene salvato.
+    private func optional(_ field: WritableKeyPath<Draft, String?>) -> Binding<String> {
+        Binding(get: { draft[keyPath: field] ?? "" }, set: { draft[keyPath: field] = $0.isEmpty ? nil : $0 })
+    }
     init(store: Store, draft: Draft) {
         self.store = store
         _draft = State(initialValue:draft)
@@ -316,11 +403,21 @@ struct ComposeForm: View {
             importing = false
         }
     }
-    private func send() {
+    private func chooseAttachments() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { attach(panel.urls) }
+    }
+    private func send(allowMissingAttachment: Bool = false) {
+        guard !sending, !importing else { return }
         guard let p else {
             if draft.submitted { problem = "Il profilo originale serve per completare la copia."; return }
             if let original = store.profiles.first(where:{ $0.id == draft.senderID }) { editProfile(original) }
             else if store.profiles.count <= 1 { editProfile(store.profiles.first) } else { setup = .profiles }
+            return
+        }
+        if !allowMissingAttachment && draft.likelyMissingAttachment {
+            confirmMissingAttachment = true
             return
         }
         do { try persist() } catch { problem = error.localizedDescription; return }
@@ -365,10 +462,21 @@ struct ComposeForm: View {
                                 Button(contact) { draft.to += (draft.to.isEmpty ? "" : ", ") + contact }
                             }
                         } label: { Image(systemName: "person.crop.circle") }.fixedSize().disabled(saved.isEmpty).help("Inserisci dalla rubrica")
+                        if !showCopies { Button("Cc, Ccn") { showCopies = true }.help("Aggiungi destinatari in copia o in copia nascosta") }
+                    }
+                    if showCopies {
+                        TextField("Cc", text: optional(\.cc), prompt: Text("In copia, visibili a tutti"))
+                        TextField("Ccn", text: optional(\.bcc), prompt: Text("In copia nascosta"))
                     }
                     TextField("Oggetto", text: $draft.subject)
                 }
                 TextEditor(text: $draft.body).font(.body).border(Color.secondary.opacity(0.35))
+                if UploadService.contains(draft.body) {
+                    Text(store.uploadAddress.isEmpty
+                         ? "«[allegato]» resterà scritto così: per trasformarlo in un link imposta la pagina in Archivio e profili → Richiesta di file…"
+                         : "All’invio «[allegato]» diventa la scritta «carica il file», in blu, con il link alla pagina dove il destinatario carica il file.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
                 if draft.signatureBelowQuote { quoteEditor }
                 if !draft.signature.isEmpty {
                     HStack(alignment:.top) {
@@ -405,9 +513,7 @@ struct ComposeForm: View {
                         catch { problem = error.localizedDescription }
                     }
                 }.fixedSize().disabled(draft.submitted || draft.transmitting)
-                Button { let panel = NSOpenPanel(); panel.allowsMultipleSelection = true
-                    if panel.runModal() == .OK { attach(panel.urls) }
-                } label: { Label("Allega…",systemImage:"paperclip") }.disabled(draft.submitted || draft.transmitting)
+                Button(action: chooseAttachments) { Label("Allega…",systemImage:"paperclip") }.disabled(draft.submitted || draft.transmitting)
                 Spacer()
                 if sending || importing { ProgressView().controlSize(.small) }
                 Button("Scarta…") { discard = true }
@@ -418,7 +524,7 @@ struct ComposeForm: View {
                  .disabled(!draft.submitted && p != nil && draft.to.isEmpty)
             }
         }.padding(22).frame(minWidth:610,minHeight:470).disabled(sending || importing)
-        .onAppear { loadSenders(); if draft.transmitting { problem = "Invio interrotto. Verifica la consegna prima di riprovare." } }
+        .onAppear { showCopies = draft.cc?.isEmpty == false || draft.bcc?.isEmpty == false; loadSenders(); if draft.transmitting { problem = "Invio interrotto. Verifica la consegna prima di riprovare." } }
         .onChange(of:draft) { _ in
             guard !finished && !sending else { return }
             store.scheduleDraft(draft) { problem = $0.localizedDescription }
@@ -435,8 +541,13 @@ struct ComposeForm: View {
             }
         }
         .confirmationDialog("La consegna precedente è incerta. Inviare di nuovo?",isPresented:$confirmRetry,titleVisibility:.visible) {
-            Button("Invia di nuovo") { draft.transmitting = false; send() }
+            Button("Invia di nuovo") { draft.transmitting = false; send(allowMissingAttachment: true) }
         }
+        .confirmationDialog("Manca un allegato?", isPresented: $confirmMissingAttachment, titleVisibility: .visible) {
+            Button("Allega…", action: chooseAttachments)
+            Button("Invia senza allegato") { send(allowMissingAttachment: true) }
+            Button("Continua a scrivere", role: .cancel) {}
+        } message: { Text("L’oggetto o il testo cita un allegato, ma non hai aggiunto file.") }
         .interactiveDismissDisabled()
         .confirmationDialog("Scartare il messaggio?", isPresented: $discard, titleVisibility: .visible) {
             Button("Scarta",role:.destructive) {

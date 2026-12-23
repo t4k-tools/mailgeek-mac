@@ -7,6 +7,7 @@ struct HTMLMail {
     private static let formatting: Set<String> = ["p","div","span","section","article","blockquote","pre","code","strong","b","i","em","u","s","small","sup","sub","h1","h2","h3","h4","h5","h6","ul","ol","li","table","thead","tbody","tfoot","tr","td","th","caption","dl","dt","dd","br","hr"]
     private static let omit: Set<String> = ["head","script","style","iframe","frame","object","embed","svg","math","link","meta","base","template","noscript","audio","video","input","button","textarea","select"]
     private static let blocks: Set<String> = ["p","div","section","article","blockquote","pre","h1","h2","h3","h4","h5","h6","li","tr","br","hr","dt","dd"]
+    private static let linkDetector = try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue)
     private(set) var hasRemoteImages = false
     private(set) var text = ""
     private var markup = ""
@@ -15,6 +16,26 @@ struct HTMLMail {
         guard let url = URL(string:s), let scheme = url.scheme?.lowercased(),
               ["https","http"].contains(scheme), url.host?.isEmpty == false else { return nil }
         return url
+    }
+    private static func webLinks(in text: String) -> [(Range<String.Index>, URL)] {
+        guard text.contains("://"), let linkDetector else { return [] }
+        return linkDetector.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap { match in
+            guard let range = Range(match.range,in:text), let url = webURL(String(text[range])) else { return nil }
+            return (range,url)
+        }
+    }
+    static func linkedText(_ text: String) -> AttributedString? {
+        let links = webLinks(in:text)
+        guard !links.isEmpty else { return nil }
+        var result = AttributedString(), cursor = text.startIndex
+        for (range,url) in links {
+            result += AttributedString(String(text[cursor..<range.lowerBound]))
+            var link = AttributedString(String(text[range]))
+            link.link = url
+            result += link
+            cursor = range.upperBound
+        }
+        return result + AttributedString(String(text[cursor...]))
     }
     private static func escaped(_ text: String) -> String {
         text.replacingOccurrences(of:"&",with:"&amp;").replacingOccurrences(of:"<",with:"&lt;")
@@ -28,6 +49,24 @@ struct HTMLMail {
         guard let root = xmlDocGetRootElement(doc) else { return nil }
         append(root, inline:inline)
         text = text.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    init(plainText: String) {
+        text = plainText
+        markup = "<div class=\"mail-plain\">"
+        var cursor = plainText.startIndex
+        for (range,url) in Self.webLinks(in:plainText) {
+            markup += Self.escaped(String(plainText[cursor..<range.lowerBound]))
+            markup += "<a rel=\"noreferrer noopener\" href=\"\(Self.escaped(url.absoluteString))\">\(Self.escaped(String(plainText[range])))</a>"
+            cursor = range.upperBound
+        }
+        markup += Self.escaped(String(plainText[cursor...])) + "</div>"
+    }
+    init?(sections: [HTMLMail]) {
+        guard let first = sections.first else { return nil }
+        if sections.count == 1 { self = first; return }
+        hasRemoteImages = sections.contains(where: \.hasRemoteImages)
+        text = sections.map(\.text).joined(separator: "\n")
+        markup = sections.map { "<section>\($0.markup)</section>" }.joined(separator: "\n")
     }
     private mutating func append(_ node: xmlNodePtr, inline: [String:String]) {
         if node.pointee.type == XML_TEXT_NODE, let bytes = node.pointee.content {
@@ -83,13 +122,20 @@ struct HTMLMail {
         if Self.blocks.contains(tag) { text += "\n" }
         else if tag == "td" || tag == "th" { text += " " }
     }
-    func document(showImages: Bool) -> String {
+    func document(showImages: Bool, subject: String? = nil, fields: [(label: String, value: String)] = []) -> String {
         let images = showImages ? "data: https: http:" : "data:"
         let body = showImages ? markup.replacingOccurrences(of:"<img referrerpolicy=\"no-referrer\" data-external-image=",with:"<img referrerpolicy=\"no-referrer\" src=") : markup
+        let header = subject.map { subject in
+            let rows = fields.map { field in
+                "<dt>\(Self.escaped(field.label))</dt><dd>\(Self.escaped(field.value))</dd>"
+            }.joined()
+            return "<header><h1>\(Self.escaped(subject))</h1><dl>\(rows)</dl></header>"
+        } ?? ""
         return """
         <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src \(images); style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off"><style>
         :root{color-scheme:light dark}body{display:flow-root;margin:0;font:14px -apple-system,sans-serif;overflow-wrap:anywhere}img,table{max-width:100%}img{height:auto}table{border-collapse:collapse}td,th{padding:.25em}pre{white-space:pre-wrap}blockquote{margin-left:1em;padding-left:1em;border-left:2px solid GrayText}
-        </style></head><body>\(body)</body></html>
+        header{padding:18px;border-bottom:1px solid GrayText}header h1{font-size:22px;margin:0 0 8px}header dl{margin:0;display:grid;grid-template-columns:38px minmax(0,1fr);gap:6px}header dt{color:GrayText}header dd{margin:0}main{padding:18px}.mail-plain{white-space:pre-wrap}section+section{margin-top:1em}
+        </style></head><body>\(header)<main>\(body)</main></body></html>
         """
     }
 }

@@ -70,7 +70,7 @@ enum BodyStructure {
         }
     }
     // Gli indici rispettano BODYSTRUCTURE (RFC 3501, sezione 7.4.2).
-    private static func attached(_ value: Value) -> Bool {
+    private static func attached(_ value: Value, related: Bool = false) -> Bool {
         guard let fields = value.items, !fields.isEmpty else { return false }
         func at(_ index: Int) -> Value? { index < fields.count ? fields[index] : nil }
         let children = fields.prefix { $0.items != nil }.count
@@ -81,10 +81,19 @@ enum BodyStructure {
         let disposition = at(dispositionIndex)?.items
         let role = disposition?.first?.text?.uppercased()
         let explicit = role == "ATTACHMENT"
-        if type == "IMAGE", !explicit, role == "INLINE" || at(3)?.text != nil { return false }
         let parameters = at(multipart ? children+1 : 2)
-        if explicit || named(parameters) || named(disposition.flatMap { $0.count > 1 ? $0[1] : nil }) { return true }
-        if multipart { return fields.prefix(children).contains(where:attached) }
+        let hasName = named(parameters) || named(disposition.flatMap { $0.count > 1 ? $0[1] : nil })
+        if type == "IMAGE", !explicit {
+            // Dentro multipart/related è una risorsa del corpo HTML. Fuori, una foto «inline»
+            // con nome file e senza Content-ID (Apple Mail, iPhone) è un allegato vero.
+            let identified = at(3)?.text != nil
+            if identified || (role == "INLINE" && (related || !hasName)) { return false }
+        }
+        if explicit || hasName { return true }
+        if multipart {
+            let inside = at(children)?.text?.uppercased() == "RELATED"
+            return fields.prefix(children).contains { attached($0,related:inside) }
+        }
         return !type.isEmpty && type != "TEXT"
     }
 }

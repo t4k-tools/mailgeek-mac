@@ -1,42 +1,70 @@
 import SwiftUI
 import WebKit
 
-struct HTMLMailView: View {
-    let content: HTMLMail
+struct MailMessageView: View {
+    let mail: Letter
+    let subject: String
+    let text: String
+    var formatted: HTMLMail?
+    var linkedText: AttributedString?
+    var source = false
     @ViewState private var showImages = false
-    @ViewState private var height = 80.0
     @ViewState private var failed = false
+
+    private var fields: [(label: String, value: String)] {
+        [("Da",mail["from"]),("A",mail["to"]),("Cc",mail["cc"]),("Ccn",mail["bcc"]),("Data",mail["date"])].filter { !$0.1.isEmpty }
+    }
+
     var body: some View {
-        VStack(alignment:.leading, spacing:8) {
-            if content.hasRemoteImages && !failed {
-                Button(showImages ? "Nascondi immagini esterne" : "Mostra immagini") { showImages.toggle() }
-            }
-            if failed {
-                Text(verbatim:content.text).textSelection(.enabled)
-                Button("Riprova in HTML") { failed = false }
+        VStack(alignment: .leading, spacing: 0) {
+            if let formatted, !source, !failed {
+                if formatted.hasRemoteImages {
+                    Button(showImages ? "Nascondi immagini esterne" : "Mostra immagini") { showImages.toggle() }
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                    Divider()
+                }
+                // The web view fills the reader and scrolls the complete HTML document.
+                MailWebView(document: formatted.document(showImages: showImages, subject: subject, fields: fields)) {
+                    failed = true
+                }
             } else {
-                MailWebView(document:content.document(showImages:showImages),height:$height,onFailure:{ failed = true })
-                    .frame(height:max(32,height))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(subject).font(.title2.bold())
+                            ForEach(fields.indices, id: \.self) { i in
+                                let field = fields[i]
+                                HStack(alignment: .top) {
+                                    Text(field.label).foregroundStyle(.secondary).frame(width: 38, alignment: .leading)
+                                    Text(field.value)
+                                }
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                        Divider()
+                        (source ? Text(verbatim:text) : linkedText.map(Text.init) ?? Text(verbatim:formatted?.text ?? text))
+                            .font(source ? .system(.body, design: .monospaced) : .body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                        if failed && !source {
+                            Button("Riprova in HTML") { failed = false }.padding(.horizontal, 18).padding(.bottom)
+                        }
+                    }.textSelection(.enabled)
+                }
             }
-        }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 private struct MailWebView: NSViewRepresentable {
     let document: String
-    @Binding var height: Double
     var onFailure: () -> Void
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var loaded: String?
         var onFailure: () -> Void = {}
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onFailure() }
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             if (error as NSError).code != NSURLErrorCancelled { onFailure() }
-        }
-        var reportHeight: (Double) -> Void = { _ in }
-        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            if let number = message.body as? NSNumber, message.frameInfo.isMainFrame { reportHeight(ceil(number.doubleValue)) }
         }
         func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if action.navigationType == .linkActivated, let url = action.request.url, HTMLMail.webURL(url.absoluteString) != nil {
@@ -45,29 +73,25 @@ private struct MailWebView: NSViewRepresentable {
             decisionHandler(action.navigationType == .other && action.targetFrame?.isMainFrame == true && action.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
         }
     }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let controller = config.userContentController
-        controller.add(context.coordinator, contentWorld:.defaultClient, name:"mailHeight")
-        let resize = "const size=()=>window.webkit.messageHandlers.mailHeight.postMessage(document.body.getBoundingClientRect().height); new ResizeObserver(size).observe(document.body); size();"
-        controller.addUserScript(WKUserScript(source:resize,injectionTime:.atDocumentEnd,forMainFrameOnly:true,in:.defaultClient))
-        let view = WKWebView(frame:.zero,configuration:config)
+        let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         return view
     }
     func updateNSView(_ view: WKWebView, context: Context) {
         context.coordinator.onFailure = onFailure
-        context.coordinator.reportHeight = { if height != $0 { height = $0 } }
         if context.coordinator.loaded != document {
             context.coordinator.loaded = document
-            view.loadHTMLString(document,baseURL:nil)
+            view.loadHTMLString(document, baseURL: nil)
         }
     }
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        view.navigationDelegate = nil
         view.stopLoading()
-        view.configuration.userContentController.removeScriptMessageHandler(forName:"mailHeight",contentWorld:.defaultClient)
     }
 }

@@ -167,6 +167,10 @@ final class FixtureGate: LiteralWire {
         print("OK · messaggio archiviato in Cestino simulato e archivio riletto")
     }
     @MainActor static func checkSessionPasswords() throws {
+        let invalidCode = Secrets.keychainFailure(-67049, action:"Accesso al Portachiavi non riuscito").localizedDescription
+        try check(invalidCode.contains("-67049") && invalidCode.contains("⌘Q") && invalidCode.contains("firma"), "errore di codice eseguibile distinto dal blocco del Portachiavi")
+        let denied = Secrets.keychainFailure(-128, action:"Accesso al Portachiavi non riuscito").localizedDescription
+        try check(denied.contains("-128") && denied.contains("sessione") && !denied.contains("⌘Q"), "rifiuto di accesso distinto dall’app aggiornata")
         let suite = "geek.session.test." + UUID().uuidString
         let defaults = UserDefaults(suiteName:suite)!
         defer { defaults.removePersistentDomain(forName:suite) }
@@ -232,6 +236,24 @@ final class FixtureGate: LiteralWire {
         reopened.profiles = [try JSONDecoder().decode(Profile.self,from:JSONEncoder().encode(legacy))]
         try check(try reopened.senders(readSecrets:{ _ in empty }).isEmpty, "vecchio profilo senza password")
         try check(try reopened.senders(readSecrets:{ _ in Secrets(smtp:"test") }).count == 1, "vecchio profilo configurato")
+        legacy.name = "Lavoro\n\nLavoro"
+        legacy.popHost = "imap.example.test\n\n"; legacy.smtpHost = " smtp.example.test\t"
+        legacy.popUser = "mittente@example.test"; legacy.popPort = 993
+        defaults.set(try JSONEncoder().encode([legacy]), forKey:"profiles")
+        let repaired = Store(defaults:defaults,shelf:testShelf,appDirectory:directory)
+        let persisted = try JSONDecoder().decode([Profile].self,from:defaults.data(forKey:"profiles")!)
+        guard let recovered = persisted.first else { throw MailError("Profilo recuperato assente") }
+        try check(repaired.profiles == persisted && recovered.name == "Lavoro" &&
+                  recovered.popHost == "imap.example.test" && recovered.smtpHost == "smtp.example.test" &&
+                  recovered.hasIncomingSettings && recovered.id == legacy.id && recovered.popPort == 993 && recovered.popUser == legacy.popUser,
+                  "profili già salvati riparati senza cambiare identità, porta o nome utente")
+        var pasted = recovered
+        pasted.name = "Ufficio\r\nAcquisti"; pasted.popHost = " imap.nuovo.example.test\n"
+        try repaired.store(pasted,secrets:empty,previous:empty,asDraft:true)
+        try check(repaired.profiles.first?.name == "Ufficio Acquisti" && repaired.profiles.first?.popHost == "imap.nuovo.example.test",
+                  "nuovo incolla normalizzato durante il salvataggio")
+        pasted.popHost = " imap://imap.example.test:993\n"
+        try check(pasted.normalizedInput.incomingSettingsIssue != nil,"URL e porte incorporate nel server restano non validi")
         print("OK · salvataggio, ripresa, attivazione e modifica dei profili")
     }
     @MainActor static func checkSignatures() throws {
@@ -546,6 +568,13 @@ final class FixtureGate: LiteralWire {
     }
 
     static func checkHTMLAndSearch() throws {
+        let signedURL = "https://verify.example.test/?Context=123&Identity.IdentityName=reader%40example.test&X-Amz-Date=20261212T221703Z&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=synthetic%2F20261212%2Feu-north-1%2Fses%2Faws4_request&Operation=ConfirmVerification&X-Amz-Signature=" + String(repeating:"a",count:64)
+        let plain = "Apri (\(signedURL)). Ignora file:///etc/hosts."
+        let linked = HTMLMail.linkedText(plain)
+        try check(linked.map { String($0.characters) } == plain && linked?.runs.compactMap { $0.link?.absoluteString } == [signedURL],
+                  "link HTTPS nel testo semplice con query firmata intatta e senza rendere cliccabili i file locali")
+        try check(HTMLMail(plainText:plain).document(showImages:false).contains("href=\"" + signedURL.replacingOccurrences(of:"&",with:"&amp;") + "\""),
+                  "link firmato intatto nella sezione semplice di un messaggio HTML")
         let html = """
         <html><head><title>Metadati</title></head><body><h1>Ricevuta</h1><table><tr><td>città e caffè</td></tr></table>
         <img src="https://images.example.test/banner.jpg" alt="Logo"><img src="cid:local" alt="Locale">
@@ -553,6 +582,8 @@ final class FixtureGate: LiteralWire {
         """
         let mail = Letter(Data(("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + Data(html.utf8).base64EncodedString()).utf8))
         guard let formatted = mail.formattedBody else { throw MailError("HTML non decodificato") }
+        let reader = formatted.document(showImages: false, subject: "<script>alert(1)</script>", fields: [("Da", "Mario <mario@example.test>")])
+        try check(reader.contains("<header>") && reader.contains("&lt;script&gt;") && !reader.contains("<script>") && reader.contains("Mario &lt;mario@example.test&gt;"), "intestazioni email visualizzate come testo nel lettore HTML")
         let hidden = formatted.document(showImages:false), shown = formatted.document(showImages:true)
         try check(formatted.hasRemoteImages && hidden.contains("<table>") && !hidden.contains("unwanted") && !hidden.contains("Metadati"),"HTML semantico e contenuti attivi esclusi")
         try check(hidden.contains("img-src data:;") && !hidden.contains("src=\"https://images.") && shown.contains("src=\"https://images."),"consenso per le immagini del singolo messaggio")
@@ -609,11 +640,12 @@ final class FixtureGate: LiteralWire {
         let read = Fixture([.line("* PREAUTH"),.line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M1 OK"),
                             .line("* 200 FETCH (UID 97 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK"),
                             .line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M3 OK"),.line("M4 OK")])
+        // La ricerca interroga prima Posta in arrivo, poi le cartelle personali.
         let search = Fixture([.line("* PREAUTH"),.line("* LIST () \"/\" \"Archivio\""),.line("M1 OK"),
-                              .line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 18]"),.line("M2 OK"),.line("+ testo"),.line("* SEARCH 1 2"),.line("M3 OK"),
+                              .line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M2 OK"),
+                              .line("* 200 EXISTS"),.line("* OK [UIDVALIDITY 18]"),.line("M3 OK"),.line("+ testo"),.line("* SEARCH 1 2"),.line("M4 OK"),
                               .line("* 1 FETCH (UID 1 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(older.count)}"),.bytes(older),.line(" BODYSTRUCTURE (\"APPLICATION\" \"PDF\" (\"NAME\" \"ricevuta.pdf\")))"),
-                              .line("* 2 FETCH (UID 2 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(newer.count)}"),.bytes(newer),.line(" BODYSTRUCTURE (\"TEXT\" \"PLAIN\"))"),.line("M4 OK"),
-                              .line("* 0 EXISTS"),.line("* OK [UIDVALIDITY 72]"),.line("M5 OK")])
+                              .line("* 2 FETCH (UID 2 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(newer.count)}"),.bytes(newer),.line(" BODYSTRUCTURE (\"TEXT\" \"PLAIN\"))"),.line("M5 OK")])
         var channels = [first.id:[list(older)],second.id:[list(newer),read,search]]
         let channelLock = NSLock()
         let store = Store(defaults:defaults,shelf:DraftShelf(root:root.appendingPathComponent("Drafts")),appDirectory:root,openIMAP:{ profile,_ in
@@ -644,7 +676,7 @@ final class FixtureGate: LiteralWire {
         store.submitSearch()
         while store.collecting { try await Task.sleep(nanoseconds:1_000_000) }
         try check(store.inbox.count == 1 && store.inbox.first?.origin == RemoteMailbox(account:second.id,name:"Archivio") && store.inbox.first?.messageKey == "18/1","ricerca oltre i primi 50, tutti i filtri e cartella di provenienza")
-        try check(search.commands.contains("M3 UID SEARCH CHARSET UTF-8 ALL SENTSINCE 06-Dec-2026 FROM \"shop\" TEXT {6}") && search.commands.contains("città") && store.collectionNote.isEmpty,"ricerca IMAP UTF-8 per letterale")
+        try check(search.commands.first(where:{ $0.contains("EXAMINE") }) == "M2 EXAMINE \"INBOX\"" && search.commands.contains("M4 UID SEARCH CHARSET UTF-8 ALL SENTSINCE 06-Dec-2026 FROM \"shop\" TEXT {6}") && search.commands.contains("città") && store.collectionNote.isEmpty,"ricerca IMAP UTF-8 per letterale")
         print("OK · arrivo unificato multiaccount, lettura, firma, casella offline e ricerca IMAP globale")
     }
 
@@ -675,6 +707,243 @@ final class FixtureGate: LiteralWire {
             try check(letter.attachments().first?.name == expected,"nome MIME esteso e continuazioni: " + expected)
         }
         print("OK · indirizzi validi, risposte multiple e nomi MIME con charset e continuazioni")
+    }
+
+    // Difetti emersi dall'analisi del 14 dicembre 2026.
+    @MainActor static func checkReportedDefects() async throws {
+        func letter(_ text: String) -> Letter { Letter(Data(text.replacingOccurrences(of:"\n",with:"\r\n").utf8)) }
+        let comma = letter("From: =?UTF-8?Q?Rossi=2C_Mario?= <mario@example.test>\nTo: me@example.test\n\nTesto")
+        try check(try replyRecipients(to:comma,ownAddress:"me@example.test") == ["mario@example.test"],"risposta a un nome codificato con virgola")
+        let broken = letter("From: =?UTF-8?B?Um9zc2ksIE1hcmlv?= mario@@example.test\nReply-To: ok@example.test\n\nTesto")
+        try check(try replyRecipients(to:broken,ownAddress:nil) == ["ok@example.test"],"Reply-To valido con mittente non interpretabile")
+        let own = letter("From: me@example.test\nTo: =?UTF-8?Q?Bianchi=3B_Luca?= <luca@example.test>\n\nTesto")
+        try check(try replyRecipients(to:own,ownAddress:"ME@example.test") == ["luca@example.test"],"risposta a propria mail con nome codificato")
+        try check(SpamRule.sender(comma["from"]) == "mario@example.test","mittente antispam con virgola nel nome decodificato")
+        try check(SpamRule.sender("Uno <a@example.test>, Due <b@example.test>") == nil &&
+                  SpamRule.sender("Finto, <buono@example.test> <cattivo@example.test>") == nil,"mittenti multipli o ambigui restano esclusi")
+
+        let photo = letter("Content-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/plain\n\nEcco la foto.\n--B\nContent-Type: image/jpeg; name=\"IMG_0001.jpeg\"\nContent-Disposition: inline; filename=\"IMG_0001.jpeg\"\nContent-Transfer-Encoding: base64\n\nAQID\n--B--")
+        let files = photo.attachments()
+        try check(photo.containsAttachment() && files.count == 1 && files[0].name == "IMG_0001.jpeg" && files[0].bytes == Data([1,2,3]),"foto inline con nome file disponibile come allegato")
+        let mixed = letter("Content-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/html\n\n<img src=\"cid:logo%40x\">\n--B\nContent-Type: image/png; name=logo.png\nContent-ID: <logo@x>\nContent-Disposition: inline; filename=logo.png\nContent-Transfer-Encoding: base64\n\nAQID\n--B--")
+        try check(!mixed.containsAttachment() && mixed.attachments().isEmpty,"immagine richiamata dall’HTML ancora esclusa fuori da multipart/related")
+        let text = #"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1)"#
+        let apple = #"("IMAGE" "JPEG" ("NAME" "IMG_0001.jpeg") NIL NIL "BASE64" 4 NIL ("INLINE" ("FILENAME" "IMG_0001.jpeg")))"#
+        try check(BodyStructure.hasAttachments("("+text+apple+" \"MIXED\")") == true &&
+                  BodyStructure.hasAttachments("("+text+apple+" \"RELATED\")") == false,"BODYSTRUCTURE: foto inline con nome fuori da multipart/related")
+
+        let boxes = ["Clienti","Trash","Junk","Sent","INBOX","Archive"].map { IMAPFolder(name:$0) }
+        try check(IMAPFolder.searchOrder(boxes).map(\.name) == ["INBOX","Sent","Archive","Clienti","Junk","Trash"],"ordine delle cartelle nella ricerca globale")
+
+        let reference = MailDate.parse("Sun, 21 Mar 2004 18:08:00 +0100")
+        try check(reference != nil && MailDate.parse("Sun, 21 Mar 04 18:08:00 +0100") == reference &&
+                  MailDate.parse("21 Mar 04 18:08 +0100") == reference && MailDate.parse("Sun,  21 Mar 2004 17:08:00 GMT") == reference &&
+                  MailDate.parse("Sun, 21 Mar 2004 12:08:00 EST") == reference && MailDate.parse("Sun, 21 Mar 2004 17:08:00") == reference &&
+                  MailDate.parse("Mon, 4 Jan 99 10:00:00 +0000") == MailDate.parse("Mon, 4 Jan 1999 10:00:00 +0000"),"anni a due cifre e fusi orari con nome")
+        try check(decodeHeader("=?UTF-8?B?UGVyY2jD?= =?UTF-8?B?qQ==?= no") == "Perché no" &&
+                  decodeHeader("=?ISO-8859-1?Q?caf=E9?= =?UTF-8?Q?_s=C3=AC?=") == "café sì","parole codificate spezzate a metà carattere")
+        let imported = Profile.imported(Data("[Profile1]\nProfileName=Vecchio\nPopServer=pop.example.test\nSmtpServer=smtp.example.test\n".utf8))
+        try check(imported.first?.smtpPort == 587 && imported.first?.smtpStartTLS == true,"INI senza porta SMTP proposto come 587 STARTTLS")
+
+        let suite = "mailgeek.defects." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let store = Store(defaults:defaults,shelf:DraftShelf(root:directory.appendingPathComponent("BozzeDifetti")),appDirectory:directory,
+                          openIMAP:{ _,_ in throw MailError("Connessione imprevista") })
+        var p = Profile.newIMAP
+        p.name = "Automatico"; p.address = "mitt@example.test"; p.popHost = "mail.example.test"; p.popUser = "u"; p.smtpHost = "mail.example.test"
+        store.profiles = [p]
+        store.mailboxes[p.id] = [IMAPFolder(name:"INBOX"),IMAPFolder(name:"INBOX.Sent",delimiter:"."),IMAPFolder(name:"INBOX.Trash",delimiter:".")]
+        try check(store.sentCopyFolder(for:p) == "INBOX.Sent","cartella Inviati rilevata senza scelta esplicita")
+        var chosen = p; chosen.sentMailbox = "Archivio invii"
+        var disabled = p; disabled.providerKeepsSent = true
+        var gmail = p; gmail.smtpHost = "smtp.gmail.com"
+        var pop = p; pop.imap = false
+        try check(store.sentCopyFolder(for:chosen) == "Archivio invii" && store.sentCopyFolder(for:disabled) == nil &&
+                  store.sentCopyFolder(for:gmail) == nil && store.sentCopyFolder(for:pop) == nil,"scelta esplicita, copia disattivata, provider che salva da solo e POP3")
+        var draft = Draft(); draft.to = "dest@example.test"; draft.subject = "Copia automatica"; draft.body = "Testo"
+        var copies = [String]()
+        try await store.deliver(draft,profile:p,smtp:{ _,_,_ in },copy:{ _,folder,_,retry in
+            try check(!retry,"prima copia"); copies.append(folder)
+        })
+        try check(copies == ["INBOX.Sent"] && store.drafts.isEmpty,"invio senza scelta esplicita copiato nella cartella Inviati")
+        draft = Draft(); draft.to = "dest@example.test"; draft.subject = "Senza copia"
+        try await store.deliver(draft,profile:disabled,smtp:{ _,_,_ in },copy:{ _,_,_,_ in throw MailError("Copia non richiesta") })
+        try check(copies.count == 1,"nessuna copia quando la conserva il provider")
+        let restored = try JSONDecoder().decode(Profile.self,from:JSONEncoder().encode(disabled))
+        try check(restored.providerKeepsSent == true && (try JSONDecoder().decode([Profile].self,from:Data(#"[{"id":"\#(UUID().uuidString)","name":"x","address":"","popHost":"","popUser":"","smtpHost":"","smtpUser":"","popPort":993,"smtpPort":465,"smtpStartTLS":false,"smtpAuth":true}]"#.utf8)))[0].providerKeepsSent == nil,"profili salvati prima della correzione ancora leggibili")
+        print("OK · risposte con nomi codificati, foto inline, ordine di ricerca, date storiche e copia automatica degli inviati")
+    }
+
+    // Nome del mittente, Cc, Ccn e Rispondi a tutti.
+    @MainActor static func checkCopiesAndSenderName() async throws {
+        func letter(_ text: String) -> Letter { Letter(Data(text.replacingOccurrences(of:"\n",with:"\r\n").utf8)) }
+        try check(senderHeader(name:nil,address:"a@example.test") == "a@example.test" &&
+                  senderHeader(name:"  ",address:"a@example.test") == "a@example.test","senza nome parte il solo indirizzo")
+        try check(senderHeader(name:"Mario Rossi",address:"a@example.test") == "Mario Rossi <a@example.test>","nome semplice in chiaro")
+        try check(senderHeader(name:"Rossi, Mario \"Studio\"",address:"a@example.test") == "\"Rossi, Mario \\\"Studio\\\"\" <a@example.test>","nome con caratteri speciali tra virgolette")
+        try check(senderHeader(name:"Mario\r\nBcc: x@example.test",address:"a@example.test") == "\"Mario Bcc: x@example.test\" <a@example.test>","ritorni a capo nel nome resi innocui")
+        let accented = senderHeader(name:"Scuola Niccolò Tommaseo, segreteria didattica e amministrazione",address:"info@example.test")
+        try check(accented.components(separatedBy:"\r\n").allSatisfy { $0.utf8.count <= 76 && $0.utf8.allSatisfy { (32...126).contains($0) } } &&
+                  accented.hasSuffix("<info@example.test>"),"nome accentato codificato e ripiegato")
+        for name in ["Mario Rossi","Rossi, Mario \"Studio\"","Scuola Niccolò Tommaseo, segreteria didattica e amministrazione","=?finto?="] {
+            let text = try makeMessage(from:"info@example.test",senderName:name,to:["b@example.test"],subject:"Prova",body:"Testo")
+            let parsed = Letter(Data(text.utf8))
+            let expected = name.contains(",") || name.contains("=?") ? nil : name
+            try check(try mailboxList(parsed.headers["from"] ?? "") == ["info@example.test"],"indirizzo del mittente riletto: " + name)
+            if let expected { try check(parsed["from"] == expected + " <info@example.test>","nome del mittente riletto: " + name) }
+            else { try check(parsed["from"].contains(name.replacingOccurrences(of:"\"",with:"\\\"")) || parsed["from"].contains(name),"nome particolare riletto: " + name) }
+        }
+
+        let lists = try deliveryRecipients(to:"a@example.test, B@example.test",cc:"b@example.test; c@example.test",bcc:"C@example.test, d@example.test, a@example.test")
+        try check(lists.to == ["a@example.test","B@example.test"] && lists.cc == ["c@example.test"] && lists.bcc == ["d@example.test"],"stesso indirizzo una sola volta tra A, Cc e Ccn")
+        let onlyTo = try deliveryRecipients(to:"a@example.test",cc:nil,bcc:"  ")
+        try check(onlyTo.cc.isEmpty && onlyTo.bcc.isEmpty,"Cc e Ccn vuoti")
+        do { _ = try deliveryRecipients(to:"a@example.test",cc:"non valido",bcc:nil); throw MailError("Cc non valido accettato") }
+        catch let error as MailError { try check(error.localizedDescription != "Cc non valido accettato","Cc non valido rifiutato") }
+        do { _ = try deliveryRecipients(to:"",cc:"c@example.test",bcc:nil); throw MailError("Invio senza A accettato") }
+        catch let error as MailError { try check(error.localizedDescription != "Invio senza A accettato","campo A obbligatorio") }
+
+        let message = try makeMessage(from:"info@example.test",to:["a@example.test"],cc:["c@example.test","e@example.test"],subject:"Con copia",body:"Testo")
+        try check(message.contains("\r\nTo: a@example.test\r\nCc: c@example.test,\r\n e@example.test\r\nSubject: Con copia\r\n") && !message.lowercased().contains("bcc"),"Cc nelle intestazioni, nessun Ccn nel messaggio")
+        let kept = sentCopy(of:message,bcc:["d@example.test","f@example.test"])
+        try check(kept == message.replacingOccurrences(of:"\r\nSubject: ",with:"\r\nBcc: d@example.test,\r\n f@example.test\r\nSubject: ") &&
+                  Letter(Data(kept.utf8))["bcc"].contains("f@example.test") && Letter(Data(kept.utf8)).body == Letter(Data(message.utf8)).body &&
+                  sentCopy(of:message,bcc:[]) == message,"Ccn solo nella copia conservata")
+
+        let group = letter("From: Capo <capo@example.test>\nTo: Io <me@example.test>, =?UTF-8?Q?Bianchi=2C_Luca?= <luca@example.test>\nCc: anna@example.test, CAPO@example.test, ME@example.test\n\nTesto")
+        let all = try replyAllRecipients(to:group,ownAddress:"me@example.test")
+        try check(all.to == ["capo@example.test"] && all.cc == ["luca@example.test","anna@example.test"],"rispondi a tutti senza sé stessi né doppioni")
+        let replyTo = letter("From: lista@example.test\nReply-To: autore@example.test\nTo: undisclosed-recipients:;\nCc: anna@example.test\n\nTesto")
+        let listed = try replyAllRecipients(to:replyTo,ownAddress:"me@example.test")
+        try check(listed.to == ["autore@example.test"] && listed.cc == ["anna@example.test"],"rispondi a tutti con Reply-To e destinatari non dichiarati")
+        let mine = letter("From: me@example.test\nTo: luca@example.test\nCc: anna@example.test\n\nTesto")
+        let again = try replyAllRecipients(to:mine,ownAddress:"me@example.test")
+        try check(again.to == ["luca@example.test"] && again.cc == ["anna@example.test"],"rispondi a tutti a una propria mail")
+        let alone = try replyAllRecipients(to:letter("From: capo@example.test\nTo: me@example.test\n\nTesto"),ownAddress:"me@example.test")
+        try check(alone.to == ["capo@example.test"] && alone.cc.isEmpty,"rispondi a tutti con un solo interlocutore")
+
+        let old = try JSONDecoder().decode(Draft.self,from:Data(#"{"id":"\#(UUID().uuidString)","attachments":[],"transmitting":false,"submitted":false,"modified":0,"to":"a@example.test","subject":"s","body":"","quote":"","signature":"","signatureBelowQuote":false}"#.utf8))
+        try check(old.cc == nil && old.bcc == nil && old.to == "a@example.test","bozze precedenti ancora leggibili")
+        var copyOnly = Draft(); copyOnly.bcc = "d@example.test"
+        try check(copyOnly.hasContent && !Draft().hasContent,"bozza con solo Ccn considerata non vuota")
+        let imported = Profile.imported(Data("[Profile1]\nProfileName=Vecchio\nFullName=Mario Rossi\nPopServer=pop.example.test\nSmtpServer=smtp.example.test\n".utf8))
+        try check(imported.first?.senderName == "Mario Rossi","nome completo importato dall'INI")
+        var typed = Profile(); typed.senderName = "  Mario\nRossi  "
+        try check(typed.normalizedInput.senderName == "Mario Rossi" && Profile().normalizedInput.senderName == nil,"nome del mittente ripulito")
+
+        let suite = "mailgeek.copies." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let store = Store(defaults:defaults,shelf:DraftShelf(root:directory.appendingPathComponent("BozzeCopie")),appDirectory:directory,
+                          openIMAP:{ _,_ in throw MailError("Connessione imprevista") })
+        var p = Profile.newIMAP
+        p.name = "Copie"; p.address = "mitt@example.test"; p.senderName = "Segreteria Demo"
+        p.popHost = "mail.example.test"; p.popUser = "u"; p.smtpHost = "mail.example.test"; p.sentMailbox = "Sent"
+        store.profiles = [p]
+        var draft = Draft(); draft.to = "a@example.test"; draft.cc = "c@example.test"; draft.bcc = "d@example.test"; draft.subject = "Tre campi"; draft.body = "Testo"
+        var envelope = [String](), transmitted = "", copied = ""
+        try await store.deliver(draft,profile:p,smtp:{ _,recipients,text in envelope = recipients; transmitted = text },copy:{ _,_,text,_ in copied = text })
+        try check(envelope == ["a@example.test","c@example.test","d@example.test"],"busta SMTP con A, Cc e Ccn")
+        try check(transmitted.hasPrefix("From: Segreteria Demo <mitt@example.test>\r\n") && transmitted.contains("\r\nCc: c@example.test\r\n") &&
+                  !transmitted.contains("d@example.test"),"messaggio trasmesso con nome del mittente e senza destinatari nascosti")
+        try check(copied.contains("\r\nBcc: d@example.test\r\n") && copied.replacingOccurrences(of:"Bcc: d@example.test\r\n",with:"") == transmitted,
+                  "copia negli inviati identica al messaggio trasmesso, più il Ccn")
+        print("OK · nome del mittente, Cc, Ccn e Rispondi a tutti")
+    }
+
+    // Richiesta di file: il codice [allegato] diventa il link alla pagina di caricamento.
+    @MainActor static func checkUploadLink() async throws {
+        let open = UploadService(address:" https://esempio.test/rac/ ")
+        try check(try open.link() == "https://esempio.test/rac/","pagina senza segreto: link semplice")
+        try check(try open.apply(to:"Carica qui: [allegato]\ne anche qui [ALLEGATO].") ==
+                  "Carica qui: https://esempio.test/rac/\ne anche qui https://esempio.test/rac/.","codice sostituito in ogni punto, senza distinguere le maiuscole")
+        try check(UploadService.contains("x [Allegato] y") && !UploadService.contains("allegato") && !UploadService.contains("[allegati]"),"riconoscimento del codice")
+        // Valore di riferimento calcolato con il codice PHP della pagina (UploadToken::sign di Pico).
+        let signed = UploadService(address:"https://esempio.test/rac/",secret:"segreto-di-prova")
+        let moment = Date(timeIntervalSince1970:1_800_000_000)
+        try check(try signed.link(now:moment) == "https://esempio.test/rac/?t=eyJleHAiOjE4MDI1OTIwMDB9.8f61db32f634a9ff126302acac6f270150afdcf2b64043b249ea7a8f92155004","link firmato identico a quello generato in PHP, valido 30 giorni")
+        try check(try UploadService(address:"https://esempio.test/rac/?lang=it",secret:"segreto-di-prova").link(now:moment).contains("?lang=it&t=eyJ"),"token aggiunto a un indirizzo con parametri")
+        for bad in ["http://esempio.test/rac/","esempio.test/rac","https://utente:pw@esempio.test/","https://esempio.test/a b","https://esempio.test/<x>","ftp://esempio.test/","https://esempio.test/#parte"] {
+            do { _ = try UploadService(address:bad).link(); throw MailError("accettato " + bad) }
+            catch let error as MailError { try check(!error.localizedDescription.hasPrefix("accettato"),"indirizzo rifiutato: " + bad) }
+        }
+        try check(try UploadService(address:"http://localhost:8082/").link() == "http://localhost:8082/","pagina locale di prova ammessa")
+
+        let suite = "mailgeek.upload." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        func makeStore() -> Store {
+            Store(defaults:defaults,shelf:DraftShelf(root:directory.appendingPathComponent("BozzeCaricamento")),appDirectory:directory,
+                  openIMAP:{ _,_ in throw MailError("Connessione imprevista") })
+        }
+        let store = makeStore()
+        var p = Profile.newIMAP
+        p.name = "Richieste"; p.address = "mitt@example.test"; p.popHost = "mail.example.test"; p.popUser = "u"; p.smtpHost = "mail.example.test"; p.providerKeepsSent = true
+        store.profiles = [p]
+        var raw = ""
+        func send(_ body: String, quote: String = "") async throws -> String {
+            var draft = Draft(); draft.to = "a@example.test"; draft.subject = "Documenti"; draft.body = body; draft.quote = quote
+            var text = ""
+            try await store.deliver(draft,profile:p,smtp:{ _,_,message in text = message })
+            raw = text
+            return Letter(Data(text.utf8)).body
+        }
+        let untouched = try await send("Carica il file: [allegato]")
+        try check(untouched.contains("[allegato]"),"senza pagina impostata il testo resta invariato")
+        var kept = [String]()
+        do { try store.saveUploadService(address:"non valido",secret:"",writeSecret:{ kept.append($0) }); throw MailError("indirizzo non valido salvato") }
+        catch let error as MailError { try check(error.localizedDescription != "indirizzo non valido salvato" && kept.isEmpty && store.uploadAddress.isEmpty,"indirizzo non valido non salvato") }
+        try store.saveUploadService(address:"https://esempio.test/rac/",secret:"",writeSecret:{ kept.append($0) })
+        try check(kept == [""] && store.uploadAddress == "https://esempio.test/rac/" && !store.uploadSigned,"pagina salvata senza segreto")
+        let plain = try await send("Carica il file: [allegato]\nGrazie",quote:"> testo citato con [allegato]")
+        try check(plain.contains("Carica il file: https://esempio.test/rac/\n") && plain.contains("> testo citato con [allegato]"),"link nel testo scritto, citazione lasciata intatta")
+        // Versione HTML: la scritta «carica il file» al posto dell'indirizzo; la citazione resta com'è.
+        let rich = Letter(Data(raw.utf8)).formattedBody?.text ?? ""
+        try check(raw.contains("Content-Type: multipart/alternative") && raw.contains("Content-Type: text/html; charset=UTF-8") &&
+                  rich.contains("Carica il file: carica il file") && rich.contains("Grazie") && !rich.contains("esempio.test") &&
+                  rich.contains("> testo citato con [allegato]"),"versione HTML con «carica il file» al posto dell’indirizzo")
+        try check(raw.components(separatedBy:"\r\n").allSatisfy { $0.utf8.count <= 76 },"righe del messaggio entro 76 caratteri")
+        let ordinary = try await send("Nessuna richiesta")
+        try check(ordinary == "Nessuna richiesta\n" && !raw.contains("multipart/") && !raw.contains("text/html"),"messaggi senza codice invariati, solo testo")
+
+        let link = "https://esempio.test/rac/?t=abc.def&x=1"
+        let page = htmlAlternative(of:"Buongiorno,\r\nper il documento " + link + ".\r\n" + link + "\r\nFatto! " + link + "\r\n  Rientro & <saluti>\r\nSito: https://altro.test/a?b=1&c=2, grazie",uploadLink:link)
+        let anchor = "<a href=\"https://esempio.test/rac/?t=abc.def&amp;x=1\" target=\"_blank\" rel=\"noopener\" style=\"color:#1155cc;text-decoration:underline\">"
+        try check(page.contains("per il documento " + anchor + "carica il file</a>.<br>"),"scritta al posto del link, punteggiatura fuori dal link")
+        try check(page.contains("<br>\r\n" + anchor + "Carica il file</a><br>") && page.contains("Fatto! " + anchor + "Carica il file</a>"),"maiuscola a inizio riga e dopo la fine di una frase")
+        try check(page.contains("&nbsp;&nbsp;Rientro &amp; &lt;saluti&gt;<br>"),"spazi iniziali conservati e caratteri speciali neutralizzati")
+        try check(page.contains("Sito: <a href=\"https://altro.test/a?b=1&amp;c=2\" target=\"_blank\" rel=\"noopener\">https://altro.test/a?b=1&amp;c=2</a>, grazie"),"altri indirizzi cliccabili e scritti per esteso")
+        let bytes = Data([37,80,68,70])
+        let mixed = Letter(Data(try makeMessage(from:"mitt@example.test",to:["a@example.test"],subject:"Documenti",body:"Qui: " + link,
+                                                attachments:[MailFile(name:"modulo.pdf",type:"application/pdf",bytes:bytes)],uploadLink:link).utf8))
+        try check(mixed.body == "Qui: " + link && mixed.formattedBody?.text.contains("Qui: carica il file") == true &&
+                  mixed.attachments().count == 1 && mixed.attachments()[0].bytes == bytes,"versione HTML insieme a un allegato vero")
+        let absent = try makeMessage(from:"mitt@example.test",to:["a@example.test"],subject:"Documenti",body:"Nessun link",uploadLink:link)
+        try check(!absent.contains("multipart/"),"link non presente nel testo: solo testo semplice")
+
+        try store.saveUploadService(address:"https://esempio.test/rac/",secret:" segreto-di-prova ",writeSecret:{ kept.append($0) })
+        try check(kept.last == "segreto-di-prova" && store.uploadSigned,"segreto consegnato al Portachiavi, non alle preferenze")
+        try check(defaults.dictionaryRepresentation().values.allSatisfy { !String(describing:$0).contains("segreto-di-prova") },"segreto assente dalle preferenze")
+        store.readUploadSecret = { "segreto-di-prova" }
+        let withToken = try await send("Carica: [allegato]")
+        // Il testo semplice è ora una delle due alternative: non ha più l'a capo finale del messaggio.
+        try check(withToken.range(of:#"^Carica: https://esempio\.test/rac/\?t=[A-Za-z0-9_-]+\.[0-9a-f]{64}$"#,options:.regularExpression) != nil,"link firmato nel messaggio spedito")
+        try check(Letter(Data(raw.utf8)).formattedBody?.text.contains("Carica: carica il file") == true,"link firmato dietro la scritta nella versione HTML")
+        let copied = try await store.uploadLink()
+        try check(copied.range(of:#"^https://esempio\.test/rac/\?t=[A-Za-z0-9_-]+\.[0-9a-f]{64}$"#,options:.regularExpression) != nil,"link da copiare firmato come quello spedito")
+        store.readUploadSecret = { "" }
+        do { _ = try await store.uploadLink(); throw MailError("copiato senza firma") }
+        catch let error as MailError { try check(error.localizedDescription != "copiato senza firma","segreto mancante: nessun link da copiare") }
+        do { _ = try await send("Carica: [allegato]"); throw MailError("spedito senza firma") }
+        catch let error as MailError { try check(error.localizedDescription != "spedito senza firma","segreto mancante: invio bloccato invece di spedire un link rifiutato") }
+        let reopened = makeStore()
+        try check(reopened.uploadAddress == "https://esempio.test/rac/" && reopened.uploadSigned,"impostazione riletta al riavvio")
+        try reopened.saveUploadService(address:"",secret:"ignorato",writeSecret:{ kept.append($0) })
+        try check(kept.last == "" && reopened.uploadAddress.isEmpty && !reopened.uploadSigned,"indirizzo vuoto: funzione disattivata e segreto rimosso")
+        do { _ = try await reopened.uploadLink(); throw MailError("link senza pagina") }
+        catch let error as MailError { try check(error.localizedDescription != "link senza pagina","senza pagina impostata nessun link da copiare") }
+        print("OK · richiesta di file con [allegato], link firmato e impostazione della pagina")
     }
 
     static func nestedMail() -> String {
@@ -1112,9 +1381,9 @@ final class FixtureGate: LiteralWire {
             if mode == "delete" { channel = Fixture(selection + [.line("M3 OK"),.line("M4 OK")]) }
             else { channel = Fixture(selection + [.line(mode == "failed" ? "M3 NO cannot move" : "M3 OK [COPYUID 8 \(removed) 20]")]) }
             let first = Data("Subject: visibile 1\r\n\r\n".utf8), third = Data("Subject: visibile 3\r\n\r\n".utf8)
-            let reload = Fixture([.line("* PREAUTH ready"),.line("M1 OK"),.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK"),
+            let reload = Fixture([.line("* PREAUTH ready"),.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M1 OK"),
                 .line("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(first.count)}"),.bytes(first),.line(")"),
-                .line("* 2 FETCH (UID 3 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(third.count)}"),.bytes(third),.line(")"),.line("M3 OK")])
+                .line("* 2 FETCH (UID 3 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(third.count)}"),.bytes(third),.line(")"),.line("M2 OK")])
             var channels = [channel,reload]
             let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
                 guard !channels.isEmpty else { throw MailError("Connessione imprevista") }
@@ -1153,6 +1422,69 @@ final class FixtureGate: LiteralWire {
             }
         }
         print("OK · selezione successiva dopo Cestino/eliminazione, ultima riga, filtri, arrivo unificato e operazioni fallite")
+    }
+    @MainActor static func checkMessageBatch() async throws {
+        let suite = "mailgeek.batch." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        var a = Profile.newIMAP, b = Profile.newIMAP
+        a.popHost = "a.example.test"; a.popUser = "a"
+        b.popHost = "b.example.test"; b.popUser = "b"
+        let select: [Packet] = [.line("* PREAUTH ready"),.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 7]"),.line("M1 OK")]
+        let markA = Fixture(select + [.line("M2 OK")]), markB = Fixture(select + [.line("M2 OK")])
+        let capabilities: [Packet] = [.line("* CAPABILITY MOVE UIDPLUS"),.line("M2 OK")]
+        let moveA = Fixture(select + capabilities + [.line("M3 OK [COPYUID 9 2 50]")])
+        let moveB = Fixture(select + capabilities + [.line("M3 NO Cartella non disponibile")])
+        var sessions = [a.id: [markA,moveA], b.id: [markB,moveB]]
+        let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ profile,_ in
+            guard var fixtures = sessions[profile.id], !fixtures.isEmpty else { throw MailError("Connessione imprevista") }
+            let fixture = fixtures.removeFirst()
+            sessions[profile.id] = fixtures
+            return try IMAP(fixture,user:"",password:"")
+        })
+        func row(_ profile: Profile, _ key: String, _ subject: String) -> Row {
+            var row = Row(key,Letter(Data("Subject: \(subject)\r\n\r\n".utf8)))
+            row.origin = RemoteMailbox(account: profile.id, name: "INBOX")
+            row.unread = true
+            return row
+        }
+        let first = row(a,"7/2","Prima"), second = row(b,"7/2","Seconda"), third = row(a,"7/1","Fuori selezione")
+        store.profiles = [a,b]; store.folder = .unified
+        store.mailboxes = [a.id: [IMAPFolder(name:"Trash A",specialUse:.trash)], b.id:[IMAPFolder(name:"Trash B",specialUse:.trash)]]
+        store.inbox = [first,second,third]; store.total = 3
+        store.selected = first.id; store.raw = Data("Anteprima".utf8)
+        store.setListSelection([first.id,second.id])
+        try check(store.selected == nil && store.raw == nil && store.batchDestinations.isEmpty,"selezione tra account distinti senza anteprima singola o destinazione condivisa")
+        guard let mark = store.messageBatch(.mark(seen: true)) else { throw MailError("Marcatura multipla indisponibile") }
+        store.runMessageBatch(mark)
+        try await eventually { !store.moving }
+        try check(store.inbox.map(\.unread) == [false,false,true] && store.listSelection == [first.id,second.id],"stato letto confermato per entrambi i messaggi con lo stesso UID su account distinti")
+        guard let trash = store.messageBatch(.trash) else { throw MailError("Cestino multiplo indisponibile") }
+        try check(!trash.requiresConfirmation,"spostamento reversibile distinto dal caso di eliminazione definitiva")
+        store.runMessageBatch(trash)
+        try await eventually { !store.moving }
+        try check(moveA.commands.contains(where: { $0.contains("UID MOVE 2 \"Trash A\"") }) &&
+                  moveB.commands.contains(where: { $0.contains("UID MOVE 2 \"Trash B\"") }),"ogni messaggio usa il Cestino del proprio account")
+        try check(store.inbox.map(\.id) == [second.id,third.id] && store.selected == second.id &&
+                  store.error?.contains("1 di 2") == true,"lo spostamento parziale conserva il messaggio rifiutato e il suo contesto")
+        print("OK · selezione multipla, conferme IMAP tra account, destinazioni e risultato parziale")
+    }
+    static func checkMissingAttachment() throws {
+        var draft = Draft()
+        draft.body = "Trovi in Allegato la ricevuta."
+        try check(draft.likelyMissingAttachment,"avviso per il testo appena scritto")
+        draft.attachments = [DraftAttachment(name: "Ricevuta.pdf", type: "application/pdf")]
+        try check(!draft.likelyMissingAttachment,"nessun avviso se il documento è allegato")
+        draft.attachments = []
+        draft.body = "Non allego documenti. Grazie."
+        draft.quote = "Il documento è in allegato."
+        draft.signature = "Non stampare gli allegati."
+        try check(!draft.likelyMissingAttachment,"citazioni, firma e indicazione negativa escluse")
+        draft.subject = "In allegato la conferma"
+        try check(draft.likelyMissingAttachment,"riconoscimento anche nell’oggetto")
+        draft.submitted = true
+        try check(!draft.likelyMissingAttachment,"nessun avviso per completare la copia di un invio già effettuato")
+        print("OK · avviso allegato mancante nel testo o nell’oggetto, con esclusioni")
     }
     @MainActor static func checkOperationIsolation() async throws {
         let suite = "mailgeek.operations." + UUID().uuidString
@@ -1267,12 +1599,15 @@ final class FixtureGate: LiteralWire {
         defaults.set(try JSONEncoder().encode([SpamRule(profile:p,sender:"bad@example.test",scope:.domain,blocked:true)]),forKey:"spamRules")
         defaults.set(try JSONEncoder().encode([p]),forKey:"profiles")
         let raw = Data("From: good@other.test\r\nSubject: disponibile\r\n\r\nCorpo".utf8)
-        func page() -> Fixture {
-            Fixture([.line("* PREAUTH ready"),.line("M1 OK"),.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M2 OK"),
-                .line("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM)] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M3 OK")])
+        func page(discover: Bool = false) -> Fixture {
+            var response: [Packet] = [.line("* PREAUTH ready")]
+            if discover { response.append(.line("M1 OK")) }
+            let tag = discover ? 2 : 1
+            return Fixture(response + [.line("* 1 EXISTS"),.line("* OK [UIDVALIDITY 5]"),.line("M\(tag) OK"),
+                .line("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM)] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M\(tag+1) OK")])
         }
         let missing = Fixture([.line("* PREAUTH ready"),.line("M1 OK")])
-        var wires: [LiteralWire] = [page(),missing,page()]
+        var wires: [LiteralWire] = [page(discover:true),missing,page()]
         var connections = 0
         let store = Store(defaults:defaults,shelf:testShelf,appDirectory:directory,openIMAP:{ _,_ in
             connections += 1
@@ -1378,15 +1713,18 @@ final class FixtureGate: LiteralWire {
         let raw = Data("From: sender@example.test\r\nSubject: primo\r\n\r\nPrimo".utf8)
         let head = Data("Subject: nuovo\r\n\r\n".utf8)
         let selected: [Packet] = [.line("* 2 EXISTS"),.line("* OK [UIDVALIDITY 5]")]
-        func page(_ both: Bool) -> Fixture {
-            var packets: [Packet] = [.line("* PREAUTH ready"),.line(#"* LIST (\Trash) "/" "Trash""#),.line("M1 OK")] + selected + [.line("M2 OK")]
+        func page(_ both: Bool, discover: Bool = false) -> Fixture {
+            var packets: [Packet] = [.line("* PREAUTH ready")]
+            if discover { packets += [.line(#"* LIST (\Trash) "/" "Trash""#),.line("M1 OK")] }
+            let tag = discover ? 2 : 1
+            packets += selected + [.line("M\(tag) OK")]
             if both {
                 packets += [.line("* 1 FETCH (UID 1 FLAGS () BODY[HEADER.FIELDS (SUBJECT)] {\(raw.count)}"),.bytes(raw),.line(")")]
             }
-            packets += [.line("* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(head.count)}"),.bytes(head),.line(")"),.line("M3 OK")]
+            packets += [.line("* 2 FETCH (UID 2 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {\(head.count)}"),.bytes(head),.line(")"),.line("M\(tag+1) OK")]
             return Fixture(packets)
         }
-        let oldList = FixtureGate(page(true),trigger:" FETCH ")
+        let oldList = FixtureGate(page(true,discover:true),trigger:" FETCH ")
         let reading = Fixture([.line("* PREAUTH ready")] + selected + [.line("M1 OK"),
             .line("* 1 FETCH (UID 1 BODY[] {\(raw.count)}"),.bytes(raw),.line(")"),.line("M2 OK")
         ] + selected + [.line("M3 OK"),.line("M4 OK")])
@@ -1434,6 +1772,11 @@ final class FixtureGate: LiteralWire {
         try await checkCollectionSearchPages()
         try await checkParallelAccounts()
         try await checkDebouncedDrafts()
+        try await checkDraftRecoveryAndSearch()
+        try checkMixedBodySections()
+        try await checkSearchRetriesFolder()
+        try await checkBatchDestinationRefresh()
+        try await checkCachedMessageLists()
         try await checkProtocolCompatibility()
         try await checkConversationBudget()
         try await checkLateSnapshots()
@@ -1441,6 +1784,8 @@ final class FixtureGate: LiteralWire {
         try await checkIndependentSpam()
         try await checkCancellationAndDeadlines()
         try await checkSelectionAfterDelete()
+        try await checkMessageBatch()
+        try checkMissingAttachment()
         try await checkReadOnOpen()
         try await checkSpam()
         try checkIdentityMigration()
@@ -1448,6 +1793,9 @@ final class FixtureGate: LiteralWire {
         try await checkUnavailableArchive()
         try checkAddressListsAndNames()
         try checkAttachmentClassification()
+        try await checkReportedDefects()
+        try await checkCopiesAndSenderName()
+        try await checkUploadLink()
         try await checkAccountIsolationAndForward()
         try checkFirstLaunchAccounts()
         try checkArchiveTrash()
@@ -1507,7 +1855,23 @@ final class FixtureGate: LiteralWire {
         let subject = String(repeating:"È la città ",count:10)
         let message = try makeMessage(from:"a@example.test",to:["b@example.test","c@example.test"],subject:subject,body:"Prima\n.\nCaffè")
         let parsed = Letter(Data(message.utf8))
-        try check(parsed["subject"] == subject && parsed.body == "Prima\n.\nCaffè", "andata e ritorno MIME UTF-8")
+        // Il corpo di testo termina con un a capo, come in ogni messaggio non codificato in base64.
+        try check(parsed["subject"] == subject && parsed.body == "Prima\n.\nCaffè\n", "andata e ritorno MIME UTF-8")
+        try check(message.contains("Content-Transfer-Encoding: quoted-printable\r\n\r\nPrima\r\n=2E\r\nCaff=C3=A8\r\n") && !message.contains("base64"),
+                  "testo accentato in quoted-printable, senza base64")
+        let simple = try makeMessage(from:"a@example.test",to:["b@example.test"],subject:"Preventivo di marzo",body:"Buongiorno,\nin allegato.\n")
+        try check(simple.contains("\r\nSubject: Preventivo di marzo\r\n") && simple.contains("Content-Transfer-Encoding: 7bit\r\n\r\nBuongiorno,\r\nin allegato.\r\n"),
+                  "oggetto e testo ASCII in chiaro")
+        let longSubject = (1...30).map { "parola\($0)" }.joined(separator:" ")
+        let tricky = "Riga con = e spazi finali  \nFrom qui inizia\n" + String(repeating:"lunga città 😀 ",count:40) + "\n.fine\n\tTab"
+        let hard = try makeMessage(from:"a@example.test",to:["b@example.test"],subject:longSubject,body:tricky)
+        let hardLetter = Letter(Data(hard.utf8))
+        try check(hard.components(separatedBy:"\r\n").allSatisfy { $0.utf8.count <= 76 } && hard.utf8.allSatisfy { $0 < 128 },
+                  "righe entro 76 caratteri e solo ASCII sul filo")
+        try check(hardLetter["subject"] == longSubject && hardLetter.body == tricky + "\n" && !hard.contains("\r\nFrom qui"),
+                  "andata e ritorno di oggetto ripiegato, righe lunghe, spazi finali e riga From")
+        let disguised = try makeMessage(from:"a@example.test",to:["b@example.test"],subject:"=?UTF-8?Q?finto?=",body:"x")
+        try check(Letter(Data(disguised.utf8))["subject"] == "=?UTF-8?Q?finto?=","oggetto che imita una parola codificata resta letterale")
         let multipart = "Content-Type: multipart/alternative; boundary=\"abc\"\r\n\r\n--abc\r\nContent-Type: text/html\r\n\r\n<b>HTML</b>\r\n--abc\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaff=E8\r\n--abc--\r\n"
         try check(Letter(Data(multipart.utf8)).body.trimmingCharacters(in:.newlines) == "caffè","MIME multipart")
         let ini = Data("[Profile1]\r\nProfileName=Test\r\nPOPServer=pop.example.test\r\nPOPPort=110\r\nSMTPPort=25\r\nPassword=ignoredPassword\r\n".utf8)

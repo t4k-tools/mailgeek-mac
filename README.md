@@ -65,7 +65,9 @@ Durante la sessione, una cache in memoria riusa il contenuto e l’analisi dei m
 
 L’arrivo unificato e il caricamento delle cartelle interrogano fino a tre account in parallelo. La posta già disponibile può essere letta e gestita mentre gli altri account rispondono. **Carica altri 50** aggiunge le intestazioni mancanti, conservando quelle già caricate.
 
-La ricerca locale e quella remota procedono in parallelo. **Carica altri risultati** continua la ricerca dalle pagine precedenti. I risultati vengono ordinati per data fra quelli caricati; altre cartelle o pagine possono aggiungere messaggi più recenti. Anche una pagina senza corrispondenze può offrire il pulsante per continuare quando rimangono messaggi da esaminare.
+Quando le cartelle di un account sono già note, l’aggiornamento della lista consulta direttamente i messaggi. Usa **Aggiorna cartelle** nella barra laterale se hai aggiunto, rinominato o rimosso una cartella dalla webmail. Le pagine successive della stessa ricerca riusano anche l’elenco delle cartelle ancora da esaminare.
+
+La ricerca locale e quella remota procedono in parallelo. **Carica altri risultati** continua la ricerca dalle pagine precedenti e riprova le cartelle che hanno dato errore. I risultati vengono ordinati per data fra quelli caricati; altre cartelle o pagine possono aggiungere messaggi più recenti. Anche una pagina senza corrispondenze può offrire il pulsante per continuare quando rimangono messaggi da esaminare.
 
 **Mostra conversazione**, sotto l’email, avvia la ricerca dei messaggi collegati. Le ricerche già completate vengono riutilizzate durante la sessione. Per mantenere il lavoro limitato, una ricerca si ferma a 200 messaggi o 50 interrogazioni; in quel caso mostra che la conversazione è parziale.
 
@@ -122,7 +124,7 @@ Dalla cartella principale:
 ./Mac/check.sh
 ```
 
-Il comando esegue **37 gruppi di controlli** con messaggi sintetici e sessioni IMAP, POP3 e SMTP simulate. Non richiede un account email reale. Copre anche migrazione dell’identità con credenziali simulate, caricamento e cache delle cartelle indipendenti dalla vista, recupero dell’archivio, profili, firme, persistenza delle bozze, MIME, nomi degli allegati, ricerca, conversazioni e protezioni delle copie pendenti.
+Il comando esegue **44 gruppi di controlli** con messaggi sintetici e sessioni IMAP, POP3 e SMTP simulate. Non richiede un account email reale. Copre anche migrazione dell’identità con credenziali simulate, caricamento e cache delle cartelle indipendenti dalla vista, recupero dell’archivio, profili, firme, persistenza delle bozze, MIME, nomi degli allegati, ricerca, conversazioni, selezione multipla, avviso per l’allegato mancante e protezioni delle copie pendenti.
 
 Verifiche di sviluppo dell’8 dicembre 2026: suite superata su macOS 27.2.1 / Apple Silicon, build universale e firma ad hoc verificate. Il pacchetto Intel è stato compilato ma non eseguito su un Mac Intel. I dialoghi grafici recenti richiedono ancora un collaudo manuale.
 
@@ -135,6 +137,8 @@ Verifica delle ottimizzazioni dell’11 dicembre 2026: superati tutti i 37 grupp
 Il [report delle dieci correzioni](Mac/README.md#report-delle-correzioni--8-dicembre-2026) descrive i problemi affrontati, le soluzioni e le prove.
 
 ## Richiesta del Portachiavi
+
+Se compare **Accesso al Portachiavi non riuscito (-67049)**, chiudi completamente MailGeek con **⌘Q** e riapri la copia aggiornata. L’errore riguarda il riconoscimento del codice dell’app e può comparire quando viene ricompilata o sostituita mentre è aperta. Prima di ricompilare o sostituire l’app, chiudila. Se persiste anche dopo la riapertura, verifica la firma della copia utilizzata; non cancellare le password salvate per tentare di risolverlo.
 
 Una richiesta di macOS per accedere alle password degli account è un’autorizzazione del Portachiavi. Il campo richiede la password del Portachiavi login, normalmente quella di accesso al Mac. Per la copia dell’app che hai compilato, **Sempre** autorizza gli accessi successivi; **Consenti** autorizza il singolo accesso. Una modifica dell’app può far richiedere nuovamente il consenso: [guida Apple](https://support.apple.com/guide/keychain-access/if-a-trusted-app-asks-for-keychain-access-kyca1331/mac).
 

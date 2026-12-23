@@ -49,7 +49,12 @@ int deliver_mail(const char *url, const char *user, const char *password,
     SET(CURLOPT_PROXY, "");
     SET(CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
     SET(CURLOPT_CONNECTTIMEOUT, 20L);
-    SET(CURLOPT_TIMEOUT, 120L);
+    /* Il limite totale cresce con la dimensione: 120 s più il tempo di caricamento a 16 KiB/s.
+       Un limite fisso interrompeva gli allegati grandi sulle linee lente. */
+    SET(CURLOPT_TIMEOUT, 120L + (long)(mail.remaining / 16384));
+    /* Una linea ferma viene comunque riconosciuta: meno di 1 byte/s per 120 s. */
+    SET(CURLOPT_LOW_SPEED_LIMIT, 1L);
+    SET(CURLOPT_LOW_SPEED_TIME, 120L);
     SET(CURLOPT_NOSIGNAL, 1L);
     if (capacity >= CURL_ERROR_SIZE) { SET(CURLOPT_ERRORBUFFER, error); }
     if (*user) {
@@ -71,7 +76,9 @@ int deliver_mail(const char *url, const char *user, const char *password,
     }
     code = curl_easy_perform(session);
     if (!message && *user && code == CURLE_OK && !authenticated) code = CURLE_LOGIN_DENIED;
-    if (message && code != CURLE_OK && mail.cursor != message) {
+    /* L'esito è incerto solo se tutto il messaggio è stato consegnato alla libreria: con una
+       parte ancora da caricare il server non può averlo accettato, ed è un errore certo. */
+    if (message && code != CURLE_OK && mail.cursor != message && mail.remaining == 0) {
         long reply = 0;
         curl_easy_getinfo(session, CURLINFO_RESPONSE_CODE, &reply);
         uncertain = reply < 400 || reply >= 600;

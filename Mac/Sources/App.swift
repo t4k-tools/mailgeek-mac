@@ -34,9 +34,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 }
 
 enum Editor: Identifiable {
-    case profile(Profile), draft(Draft), profiles, contacts, signatures, spamRules
+    case profile(Profile), draft(Draft), profiles, contacts, signatures, spamRules, uploadService
     var id: String {
-        switch self { case .profile(let p): return p.id.uuidString; case .draft(let d): return d.id.uuidString; case .profiles: return "profiles"; case .contacts: return "contacts"; case .signatures: return "signatures"; case .spamRules: return "spamRules" }
+        switch self { case .profile(let p): return p.id.uuidString; case .draft(let d): return d.id.uuidString; case .profiles: return "profiles"; case .contacts: return "contacts"; case .signatures: return "signatures"; case .spamRules: return "spamRules"; case .uploadService: return "uploadService" }
     }
 }
 
@@ -45,7 +45,10 @@ struct Reader: View {
     @ViewState private var editor: Editor?
     @AppStorage("reader.geekAppearance") private var geek = false
     @ViewState private var source = false
+    @ViewState private var openConversation: ConversationSelection?
     @ViewState private var confirmDelete = false
+    @ViewState private var confirmBatch = false
+    @ViewState private var pendingBatch: MessageBatch?
     @ViewState private var confirmForwardAttachments = false
     @ViewState private var forwardDraft: Draft?
     @ViewState private var forwardFiles = [MailFile]()
@@ -86,20 +89,51 @@ struct Reader: View {
         return store.folder == .globalSearch ? name + " · " + IMAPFolder(name:origin.name).title : name
     }
     private var trashTitle: String {
+        if !store.multipleSelection.isEmpty { return store.messageBatch(.trash)?.title ?? "Cestino" }
         guard let p = store.profile else { return "Sposta nel Cestino del Mac" }
         return p.usesIMAP && !store.inTrash ? "Sposta nel Cestino" : "Elimina definitivamente dal server"
+    }
+    private var trashDisabled: Bool {
+        if !store.multipleSelection.isEmpty { return store.messageBatch(.trash) == nil }
+        return store.selected == nil || store.busy || store.moving || store.folder == .drafts ||
+            store.selectedDraft != nil || (store.profile == nil && store.scanning)
+    }
+    private func trashSelection() {
+        if !store.multipleSelection.isEmpty {
+            if let batch = store.messageBatch(.trash) { startBatch(batch) }
+        } else if store.profile?.usesIMAP == true && !store.inTrash {
+            if let trash = store.primaryMailbox(.trash) { store.move(to: trash) }
+            else { store.error = "Cestino IMAP non individuato. Scegli la cartella con Messaggio → Sposta in." }
+        } else { confirmDelete = true }
+    }
+    @ViewBuilder private var archiveButton: some View {
+        if let batch = store.messageBatch(.archive) {
+            Button { startBatch(batch) } label: { Label(batch.title, systemImage: "archivebox") }
+                .help("Sposta i messaggi selezionati in Archivio")
+        } else if store.multipleSelection.isEmpty, let archive = store.primaryMailbox(.archive), archive != store.mailboxName {
+            Button { store.move(to: archive) } label: { Label("Archivia", systemImage: "archivebox") }
+                .help("Sposta in Archivio").disabled(store.selected == nil || store.busy || store.moving)
+        }
     }
     private func editProfile(_ p: Profile?) {
         editor = .profile(p ?? .newIMAP)
     }
-    private func compose(_ mode: String = "", message: Letter? = nil) {
+    private func compose(_ mode: String = "", message: Letter? = nil, all: Bool = false) {
         var d = Draft()
         if !mode.isEmpty, let m = message ?? store.displayedMail ?? store.raw.map(Letter.init) {
             store.prepareReplySender(&d)
             let reply = mode == "Re"
             if reply {
                 d.linkReply(to: m)
-                do { d.to = try replyRecipients(to:m,ownAddress:store.profile?.address).joined(separator:", ") }
+                do {
+                    if all {
+                        let lists = try replyAllRecipients(to:m,ownAddress:store.profile?.address)
+                        d.to = lists.to.joined(separator:", ")
+                        if !lists.cc.isEmpty { d.cc = lists.cc.joined(separator:", ") }
+                    } else {
+                        d.to = try replyRecipients(to:m,ownAddress:store.profile?.address).joined(separator:", ")
+                    }
+                }
                 catch { store.error = error.localizedDescription; return }
             }
             let subject = store.subject(m["subject"],from:m["from"],profile:store.profile)
@@ -170,7 +204,7 @@ struct Reader: View {
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(store.visible, selection: $store.selected) { row in
+                List(store.visible, selection: Binding(get: { store.listSelection }, set: store.setListSelection)) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             if row.unread == true { Circle().fill(Color.accentColor).frame(width: 7,height: 7).accessibilityLabel("Non letto") }
@@ -191,46 +225,78 @@ struct Reader: View {
             }
         }
     }
+    private func startBatch(_ batch: MessageBatch) {
+        if batch.requiresConfirmation {
+            pendingBatch = batch
+            confirmBatch = true
+        } else { store.runMessageBatch(batch) }
+    }
+    private var batchDetail: some View {
+        VStack(spacing: 12) {
+            Text("\(store.multipleSelection.count) messaggi selezionati").font(.title2.bold())
+            if store.moving {
+                ProgressView("Operazione in corso…").controlSize(.small)
+            } else {
+                if let read = store.messageBatch(.mark(seen: true)), let unread = store.messageBatch(.mark(seen: false)) {
+                    HStack {
+                        Button(read.title) { startBatch(read) }
+                        Button(unread.title) { startBatch(unread) }
+                    }
+                }
+                if let archive = store.messageBatch(.archive) { Button(archive.title) { startBatch(archive) } }
+                let destinations = store.batchDestinations
+                if !destinations.isEmpty {
+                    Menu("Sposta in") {
+                        ForEach(destinations) { box in
+                            Button(box.title) {
+                                if let batch = store.messageBatch(.move(box.name)) { startBatch(batch) }
+                            }
+                        }
+                    }.fixedSize().disabled(store.busy)
+                }
+                if let trash = store.messageBatch(.trash) { Button(trash.title) { startBatch(trash) } }
+            }
+        }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
     @ViewBuilder private var detail: some View {
-        if let draft = store.selectedDraft {
+        if !store.multipleSelection.isEmpty {
+            batchDetail
+        } else if let draft = store.selectedDraft {
             VStack(alignment:.leading,spacing:12) {
                 Text(draft.subject.isEmpty ? "(Senza oggetto)" : draft.subject).font(.title2.bold())
                 Text(draft.to)
+                if let cc = draft.cc, !cc.isEmpty { Text("Cc: " + cc).foregroundStyle(.secondary) }
+                if let bcc = draft.bcc, !bcc.isEmpty { Text("Ccn: " + bcc).foregroundStyle(.secondary) }
                 Button(draft.submitted ? "Completa archiviazione…" : "Riprendi bozza…") { editor = .draft(draft) }
                 ScrollView { Text(draft.outgoingBody).frame(maxWidth:.infinity,alignment:.leading) }
             }.padding()
         } else if let data = store.raw {
             let mail = store.displayedMail ?? Letter(data)
             let files = store.receivedFiles
+            let subject = mail["subject"].isEmpty ? "(Senza oggetto)" : store.subject(mail["subject"],from:mail["from"],profile:store.profile)
+            let conversation = conversationSelection(for: mail)
+            let showsConversation = conversation != nil && conversation == openConversation && !source
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(mail["subject"].isEmpty ? "(Senza oggetto)" : store.subject(mail["subject"],from:mail["from"],profile:store.profile)).font(.title2.bold()).textSelection(.enabled)
-                    ForEach([("from","Da"),("to","A"),("cc","Cc"),("date","Data")], id: \.0) { field in
-                        if !mail[field.0].isEmpty {
-                            HStack(alignment: .top) { Text(field.1).foregroundStyle(.secondary).frame(width: 38, alignment: .leading); Text(mail[field.0]).textSelection(.enabled) }
-                        }
+                ZStack {
+                    MailMessageView(mail: mail, subject: subject, text: source ? legacyText(data) : store.displayedText,
+                                    formatted: store.formattedBody, linkedText: store.displayedLinkedText, source: source)
+                        .id(store.selected)
+                        .opacity(showsConversation ? 0 : 1)
+                        .allowsHitTesting(!showsConversation)
+                        .accessibilityHidden(showsConversation)
+                    if showsConversation, let conversation, let profile = store.profile {
+                        ConversationView(store: store, profile: profile, mail: mail, folder: conversation.folder, rowID: conversation.row) { linked in
+                            compose("Re", message: linked)
+                        }.id(conversation)
                     }
-                }.padding(18)
+                }.frame(maxHeight: .infinity)
                 Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !source, let formatted = store.formattedBody {
-                            HTMLMailView(content:formatted).id(store.selected).padding(18)
-                        } else {
-                            Text(verbatim: source ? legacyText(data) : store.displayedText)
-                            .font(source ? .system(.body, design: .monospaced) : .body).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(18)
-                        }
-                        if !source, let p = store.profile, p.usesIMAP, let id = store.selectedKey {
-                            ConversationView(store: store, profile: p, mail: mail, folder: store.mailboxName, rowID: id) { linked in
-                                compose("Re", message: linked)
-                            }
-                            .id(ConversationSelection(profile: p.id, folder: store.mailboxName, row: id))
-                        }
-                    }
+                if let conversation, !source {
+                    Button(showsConversation ? "Torna al messaggio" : "Mostra conversazione") {
+                        openConversation = showsConversation ? nil : conversation
+                    }.padding(.horizontal, 10).padding(.vertical, 5)
+                    Divider()
                 }
-                Spacer(minLength: 0)
-                Divider()
                 if !files.isEmpty {
                     HStack {
                         Image(systemName:"paperclip")
@@ -244,7 +310,8 @@ struct Reader: View {
                 }
                 HStack {
                     Toggle("Sorgente", isOn: $source).toggleStyle(.checkbox)
-                    Spacer()
+                        .onChange(of: source) { value in if value { openConversation = nil } }
+                    Spacer(minLength: 0)
                     if let p = store.profile, p.usesIMAP, let row = store.inbox.first(where: { $0.id == store.selected }) {
                         Menu("Messaggio") {
                             Button(row.unread == true ? "Segna come letto" : "Segna come non letto") { store.toggleRead() }
@@ -257,13 +324,18 @@ struct Reader: View {
                     }
                     Button("Salva .eml…") { store.export() }
                 }.padding(10)
-            }
+            }.onChange(of: store.selected) { _ in openConversation = nil }
         } else {
             VStack(spacing: 12) {
                 Image(systemName: "envelope.open").font(.system(size: 36, weight: .light)).foregroundStyle(.secondary)
                 Text(store.busy ? "Lettura della posta…" : "Seleziona un messaggio").foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+    private func conversationSelection(for mail: Letter) -> ConversationSelection? {
+        guard let profile = store.profile, profile.usesIMAP, let id = store.selectedKey,
+              !MessageLinks(mail).all.isEmpty else { return nil }
+        return ConversationSelection(profile: profile.id, folder: store.mailboxName, row: id)
     }
     private func divider(at x: Double, width: Double, label: String, resize: @escaping (Double) -> Void) -> some View {
         ReaderDivider(width: width, resize: resize)
@@ -303,7 +375,7 @@ struct Reader: View {
             }
         }
     }
-    var body: some View {
+    private var readerContent: some View {
         VStack(spacing: 0) {
             columns
             Divider()
@@ -332,34 +404,35 @@ struct Reader: View {
             }.padding(.horizontal,12).padding(.vertical,5).font(.caption).foregroundStyle(.secondary)
         }.frame(minWidth: 790, minHeight: 450)
         .onChange(of: store.selected) { id in source = false; store.read(id) }
-        .onChange(of: store.search) { _ in
-            if !store.visible.contains(where: { $0.id == store.selected }) { store.selected = nil }
-        }
+        .onChange(of: store.search) { _ in store.restrictListSelectionToVisibleRows() }
+        .onChange(of: store.inbox) { _ in if !store.multipleSelection.isEmpty { store.restrictListSelectionToVisibleRows() } }
+        .onChange(of: store.archived) { _ in if !store.multipleSelection.isEmpty { store.restrictListSelectionToVisibleRows() } }
         .preferredColorScheme(geek ? .light : .dark)
-        .toolbar {
+    }
+
+    @ToolbarContentBuilder private var readerToolbar: some ToolbarContent {
+        ToolbarItemGroup {
             AppearanceSwitch(geek:$geek)
             if !geek { Button { compose() } label: { Label("Scrivi",systemImage:"square.and.pencil") }.help("Scrivi un messaggio").keyboardShortcut("n") }
             Button { store.refresh() } label: { Label("Aggiorna",systemImage:"arrow.clockwise") }.disabled(store.busy || store.scanning || (!store.folder.combinesMail && store.folder != .drafts && store.root == nil && store.profile == nil)).keyboardShortcut("r")
             Button { store.select(.globalSearch) } label: { Label("Cerca in tutta la posta",systemImage:"magnifyingglass") }
                 .help("Cerca in tutta la posta").keyboardShortcut("f",modifiers:[.command,.shift])
+        }
+        ToolbarItemGroup {
             Button { compose("Re") } label: { Label("Rispondi",systemImage:"arrowshape.turn.up.left") }.disabled(store.raw == nil)
+            Button { compose("Re", all: true) } label: { Label("Rispondi a tutti",systemImage:"arrowshape.turn.up.left.2") }
+                .help("Rispondi al mittente e agli altri destinatari").disabled(store.raw == nil)
             Button { compose("Fwd") } label: { Label("Inoltra",systemImage:"arrowshape.turn.up.right") }.disabled(store.raw == nil || forwarding)
             Button { store.confirmSpam = true } label: { Label("Spam",systemImage:"exclamationmark.octagon") }
                 .help("Sposta in Spam e blocca il mittente o il dominio").disabled(!store.canClassifySpam || store.spamSender == nil)
             Button { store.classifySpam(false) } label: { Label("Non è spam",systemImage:"checkmark.shield") }
                 .help("Consenti il mittente e recupera il messaggio dalla cartella Spam").disabled(!store.canClassifySpam || store.spamSender == nil)
-            if let archive = store.primaryMailbox(.archive), archive != store.mailboxName {
-                Button { store.move(to: archive) } label: { Label("Archivia", systemImage: "archivebox") }
-                    .help("Sposta in Archivio").disabled(store.selected == nil || store.busy || store.moving)
-            }
-            Button {
-                if store.profile?.usesIMAP == true && !store.inTrash {
-                    if let trash = store.primaryMailbox(.trash) { store.move(to: trash) }
-                    else { store.error = "Cestino IMAP non individuato. Scegli la cartella con Messaggio → Sposta in." }
-                } else { confirmDelete = true }
-            } label: {
+        }
+        ToolbarItemGroup {
+            archiveButton
+            Button(action: trashSelection) {
                 Label(trashTitle, systemImage:"trash")
-            }.help(trashTitle).disabled(store.selected == nil || store.busy || store.moving || store.folder == .drafts || store.selectedDraft != nil || (store.profile == nil && store.scanning))
+            }.help(trashTitle).disabled(trashDisabled)
             Menu {
                 Button("Apri archivio…") { store.openArchive() }
                 Button("Importa profili da INI…") { store.importINI() }
@@ -369,8 +442,21 @@ struct Reader: View {
                 Button("Gestisci firme…") { editor = .signatures }
                 Button("Rubrica…") { editor = .contacts }
                 Button("Regole antispam…") { editor = .spamRules }
+                Button("Richiesta di file…") { editor = .uploadService }
+                if !store.uploadAddress.isEmpty {
+                    Button("Copia link per richiesta di file") {
+                        Task {
+                            do { UploadService.copy(try await store.uploadLink()); store.status = "Link di caricamento copiato negli appunti: vale 30 giorni." }
+                            catch { store.status = error.localizedDescription }
+                        }
+                    }
+                }
             } label: { Label("Archivio e profili",systemImage:"ellipsis.circle") }
         }
+    }
+
+    var body: some View {
+        readerContent.toolbar { readerToolbar }
         .sheet(item: $editor) { item in
             switch item {
             case .profile(let p): ProfileForm(store:store,p:p)
@@ -379,6 +465,7 @@ struct Reader: View {
             case .contacts: ContactsForm()
             case .signatures: SignaturesForm(store:store)
             case .spamRules: SpamRulesForm(store:store)
+            case .uploadService: UploadServiceForm(store:store)
             }
         }
         .confirmationDialog("Segna come spam",isPresented:$store.confirmSpam,titleVisibility:.visible) {
@@ -404,6 +491,16 @@ struct Reader: View {
             }
             Button("Annulla", role: .cancel) {}
         } message: { Text(store.visible.first(where: { $0.id == store.selected })?.subject ?? "") }
+        .confirmationDialog("Operazione sui messaggi selezionati", isPresented: $confirmBatch, titleVisibility: .visible, presenting: pendingBatch) { batch in
+            Button(batch.title, role: .destructive) { store.runMessageBatch(batch) }
+            Button("Annulla", role: .cancel) {}
+        } message: { batch in
+            if batch.permanentCount > 0 {
+                Text("\(batch.permanentCount) di \(batch.count) messaggi saranno eliminati definitivamente dal server.")
+            } else {
+                Text("\(batch.count) messaggi saranno spostati nel Cestino. Quelli dell’archivio locale andranno nel Cestino del Mac.")
+            }
+        }
         .alert("MailGeek", isPresented: Binding(get: {store.error != nil}, set: { if !$0 { store.error = nil } })) { Button("OK") { store.error = nil } } message: { Text(store.error ?? "") }
     }
 }
